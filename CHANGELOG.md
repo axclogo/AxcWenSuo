@@ -5,7 +5,9 @@
 
 ## [Unreleased]
 
-按 `docs/REQUIREMENTS.md` v1.1。
+## [0.2.0] - 2026-12-01
+
+按 `docs/REQUIREMENTS.md` v1.1。首次发布到 PyPI。
 
 ### Changed
 - 切段版本 2（FR-401~406）：空标题单元并入首个子章节；表格前的短说明作为表格标题随表头重复；表格段参与短段合并；
@@ -18,7 +20,7 @@
 ### Added
 - 发布默认向量模型 Release `models-v1`，`ws models download` 可用；哈希写入 `embedder_meta.py`。
 - 重排模型的 `model_meta.json` 可以不带 `default_min_score`，阈值改由 `rerank.min_score` 或 `min_score` 提供（FR-611）。
-- CI：失败用例写成注解；新增 docs 扩展（Docling）测试任务；新增打标签发布 PyPI 的工作流。
+- CI：失败用例写成注解；新增 docs 扩展（Docling）测试任务。
 - `--expand-section` / `SearchOptions(expand_section=True)`：结果扩展为命中段所在章节（FR-605，借鉴 haiku.rag）。
 - `tools/export_embedder.py` 导出后校验 opset、单文件、可加载、输出名与形状。
 
@@ -70,5 +72,6 @@
   `tools/export_embedder.py` 本地导出，或临时关闭 `dense`。
 - Docling 解析路径未进入默认 CI（依赖体积大），维护者需在本地安装 `docs` 扩展后运行 `tests/test_docling.py`。
 
-[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.2.0
 [0.1.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.1.0

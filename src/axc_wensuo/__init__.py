@@ -5,7 +5,7 @@ from __future__ import annotations
 from axc_wensuo.errors import ConfigError, WenSuoError, WenSuoRuntimeError
 from axc_wensuo.kb import KnowledgeBase, ListDocsOptions, ReadOptions, SearchOptions
 
-__version__ = '0.1.0'
+__version__ = '0.2.0'
 
 __all__ = [
 	'ConfigError',

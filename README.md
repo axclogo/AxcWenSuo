@@ -8,7 +8,7 @@
 
 中文优先、不起服务、目录即知识库的本地 RAG 引擎。人和程序共用同一个内核：命令行、Python API。
 
-> 状态：`0.1.0`（Alpha）。核心检索、同步、引用、缺口清单、评测、CLI/API 已实现并有自动化测试；
+> 状态：`0.2.0`（Alpha）。核心检索、同步、引用、缺口清单、评测、CLI/API 已实现并有自动化测试；
 
 ## 特性
 
@@ -26,6 +26,16 @@
 
 从源码安装：
 
+在自己的项目里作为依赖安装：
+
+```bash
+uv add axc-wensuo            # 核心：Markdown / TXT / CSV
+uv add "axc-wensuo[docs]"    # 另加 PDF / Office / HTML 解析
+uv run ws models download    # 下载默认向量模型（约 95 MB）
+```
+
+从源码开发：
+
 ```bash
 git clone https://github.com/axclogo/AxcWenSuo.git
 cd AxcWenSuo
@@ -40,9 +50,8 @@ uv sync --extra docs
 ```
 
 > `docs` 扩展使用 Docling。首次解析 PDF 时 Docling 会下载版面/表格模型（需要网络），之后离线可用；
-> 也可以按 Docling 文档预置 `DOCLING_ARTIFACTS_PATH`。CI 不安装 Docling，相关测试会自动跳过。
+> 也可以按 Docling 文档预置 `DOCLING_ARTIFACTS_PATH`。未安装 Docling 时相关测试自动跳过；CI 另有一个安装 docs 扩展的任务。
 
-发布到 PyPI 后可用：`pip install "axc-wensuo[docs]"`。
 
 ## 快速开始
 

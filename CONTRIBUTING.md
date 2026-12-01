@@ -69,9 +69,10 @@ uv run pytest
    `gh release create models-v1 dist/models/bge-small-zh-v1.5/model.onnx dist/models/bge-small-zh-v1.5/tokenizer.json --title models-v1 --notes "bge-small-zh-v1.5 ONNX（opset 17）"`
 3. 把两个哈希填进 `src/axc_wensuo/embedder_meta.py` 的 `MODEL_FILES`，更新 README 的模型说明和 CHANGELOG。
 ### 发布 Python 包
-1. 一次性配置：在 PyPI 为项目 `axc-wensuo` 添加可信发布者（仓库 `axclogo/AxcWenSuo`、工作流 `release.yml`、环境 `pypi`），并在 GitHub 仓库设置里建 `pypi` 环境。
-2. 改 `src/axc_wensuo/__init__.py` 的 `__version__` 和 CHANGELOG，提交后推送同名标签：`git tag v0.2.0 && git push origin v0.2.0`。
-   工作流会校验标签与版本一致，然后构建并上传。
+1. 改 `src/axc_wensuo/__init__.py` 的 `__version__`，把 CHANGELOG 的 Unreleased 改成该版本并写日期，提交。
+2. 构建并上传（PyPI 令牌只放在环境变量里，不写进仓库、命令行参数或日志）：
+   `rm -rf dist && uv build && UV_PUBLISH_TOKEN=<令牌> uv publish`
+3. 打标签推送：`git tag v<版本> && git push origin v<版本>`。
 ## 提交与 Pull Request
 
 - 一个 PR 做一件事；包含行为变更时同步更新文档与 CHANGELOG。
