@@ -59,7 +59,7 @@ uv run pytest
 - 旧索引会明确报错并提示删除索引目录，不做隐式迁移。
 - 在 `tests/test_sync.py` 中补重建、增量、并发场景。
 
-### 发布新版本的模型（`models-v1`）
+### 发布新版本的模型（`models-v1` 已发布；换模型或 revision 时用新标签）
 1. 导出（torch 等只临时安装，不进项目依赖）：
    `uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5`
    脚本会校验 opset、单文件、可加载、输出名与形状，并打印两个文件的 SHA-256。同一 revision 重复导出结果逐字节相同。

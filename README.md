@@ -9,7 +9,6 @@
 中文优先、不起服务、目录即知识库的本地 RAG 引擎。人和程序共用同一个内核：命令行、Python API。
 
 > 状态：`0.1.0`（Alpha）。核心检索、同步、引用、缺口清单、评测、CLI/API 已实现并有自动化测试；
-> 默认向量模型的 Release（`models-v1`）尚未发布，见[准备模型](#准备模型)。
 
 ## 特性
 
@@ -136,24 +135,20 @@ kbs:
 
 向量检索默认开启，需要 `bge-small-zh-v1.5` 的 ONNX 导出（约 95 MB，512 维，CLS + L2 归一化）。
 
-**当前 `models-v1` Release 尚未发布**，`ws models download` 会明确报错。两种方式：
-
-1. 自己导出（需要临时安装 torch/transformers，不进入项目依赖）：
-
+执行 `ws models download` 从本仓库 GitHub Release [`models-v1`](https://github.com/axclogo/AxcWenSuo/releases/tag/models-v1)
+下载到 `~/.cache/wensuo/models/`（或 `models_dir`），下载后校验 SHA-256，不一致报错。
+查询时发现缺模型只报错提示执行该命令，不会自动联网。网络受限时有两种替代方式：
+1. 自己导出（torch 等只临时安装，不进入项目依赖），结果与 Release 逐字节相同：
    ```bash
-   uv run --with torch --with transformers --with huggingface_hub \
-       python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5
+   uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime \
+       --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5
    ```
-
    然后在 `wensuo.yaml` 中设置 `models_dir` 指向 `dist/models`（目录结构为
    `<models_dir>/bge-small-zh-v1.5/{model.onnx,tokenizer.json}`）。
-
 2. 暂时关闭向量，只用关键词检索：
-
    ```yaml
    dense: {enabled: false}
    ```
-
 重排是可选项，默认关闭。开启时把 `rerank.model_dir` 指向一个包含 `model.onnx`、`tokenizer.json`、
 `model_meta.json` 的目录（规格见需求文档第 7.4 节）。
 

@@ -161,11 +161,53 @@ def test_offline_search_does_not_open_socket(kb_factory, monkeypatch):
 	result = search(kb, '鲸鱼', sync=False)
 	assert result.results
 
-def test_models_download_reports_unpublished(kb_factory):
-	kb = kb_factory({'甲.md': DOC})
-	result = run_cli(kb.root, 'models', 'download')
-	assert result.returncode == 3
-	assert '尚未发布' in result.stderr
+def _serve_release(monkeypatch, files: dict[str, bytes], hashes: dict[str, str]):
+	"""Serve release files locally instead of GitHub. 用本地字节代替 GitHub 下载。"""
+	import io
+	import urllib.request
+
+	from axc_wensuo import embedder_meta
+
+	monkeypatch.setattr(embedder_meta, 'MODEL_FILES', hashes)
+
+	def fake_urlopen(url, timeout=None):
+		name = url.rsplit('/', 1)[-1]
+		assert url == embedder_meta.download_url(name)
+		return io.BytesIO(files[name])
+
+	monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+
+
+def test_models_download_verifies_and_writes_files(tmp_path, monkeypatch):
+	import hashlib
+
+	from axc_wensuo.dense import download_model
+
+	files = {'model.onnx': b'onnx-bytes', 'tokenizer.json': b'{}'}
+	_serve_release(monkeypatch, files, {name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
+	written = download_model(tmp_path)
+	assert [path.read_bytes() for path in written] == [files['model.onnx'], files['tokenizer.json']]
+	assert not list(tmp_path.rglob('*.part'))
+
+
+def test_models_download_rejects_checksum_mismatch(tmp_path, monkeypatch):
+	from axc_wensuo.dense import download_model
+	from axc_wensuo.errors import WenSuoRuntimeError
+
+	files = {'model.onnx': b'tampered', 'tokenizer.json': b'{}'}
+	_serve_release(monkeypatch, files, {'model.onnx': '0' * 64, 'tokenizer.json': '0' * 64})
+	with pytest.raises(WenSuoRuntimeError, match='SHA-256'):
+		download_model(tmp_path)
+	assert not (tmp_path / 'bge-small-zh-v1.5' / 'model.onnx').exists()
+	assert not list(tmp_path.rglob('*.part'))
+
+
+def test_release_hashes_are_published():
+	from axc_wensuo import embedder_meta
+
+	assert embedder_meta.release_published()
+	assert all(len(value) == 64 for value in embedder_meta.MODEL_FILES.values())
+
 
 def test_cli_sync_text_report_goes_to_stderr(kb_factory):
 	kb = kb_factory({'甲.md': DOC})
