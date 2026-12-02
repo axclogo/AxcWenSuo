@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from axc_wensuo.errors import WenSuoRuntimeError
+from axc_wensuo.errors import WenSuoRuntimeError, onnx_errors
 from axc_wensuo.hashing import file_sha256
 
 REQUIRED_META_FIELDS = ('max_length', 'temperature', 'bias')
@@ -92,9 +92,10 @@ class Reranker:
 		if threads is not None and threads > 0:
 			options.intra_op_num_threads = threads
 		options.inter_op_num_threads = 1
-		self.session = ort.InferenceSession(
-			str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
-		)
+		with onnx_errors():
+			self.session = ort.InferenceSession(
+				str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
+			)
 		self.tokenizer = HFTokenizer.from_file(str(directory / 'tokenizer.json'))
 		self.input_names = {item.name for item in self.session.get_inputs()}
 		outputs = self.session.get_outputs()
@@ -136,7 +137,9 @@ class Reranker:
 		feeds: dict[str, np.ndarray] = {'input_ids': input_ids, 'attention_mask': attention}
 		if 'token_type_ids' in self.input_names:
 			feeds['token_type_ids'] = type_ids
-		return np.asarray(self.session.run([self.output_name], feeds)[0], dtype=np.float32)
+		with onnx_errors():
+			output = self.session.run([self.output_name], feeds)[0]
+		return np.asarray(output, dtype=np.float32)
 
 	def score(self, query: str, passages: list[tuple[list[str], str]]) -> list[float]:
 		if not passages:

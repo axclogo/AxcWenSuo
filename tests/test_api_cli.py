@@ -72,6 +72,7 @@ def test_cli_json_structure(kb_factory):
 		'rank',
 		'chunk_id',
 		'doc_id',
+		'doc_sha256',
 		'doc_title',
 		'scope',
 		'title_path',

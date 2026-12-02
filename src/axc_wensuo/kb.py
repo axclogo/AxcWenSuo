@@ -7,9 +7,11 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
@@ -17,8 +19,16 @@ from typing import Any
 
 from axc_wensuo.chunker import CHUNKER_VERSION
 from axc_wensuo.config import SYNONYMS_NAME, Config, load_config, resolve_root
-from axc_wensuo.dense import Embedder, model_dir_for, model_identity, model_ready, require_model, vector_to_blob
-from axc_wensuo.errors import ConfigError, WenSuoRuntimeError
+from axc_wensuo.dense import (
+	MODEL_FILENAMES,
+	Embedder,
+	model_dir_for,
+	model_identity,
+	model_ready,
+	require_model,
+	vector_to_blob,
+)
+from axc_wensuo.errors import ConfigError, SyncError, WenSuoRuntimeError
 from axc_wensuo.filters import Filters
 from axc_wensuo.gaps import GapQuery, record_gap, should_record
 from axc_wensuo.gaps import list_gaps as list_gaps_impl
@@ -37,13 +47,16 @@ from axc_wensuo.models import (
 	ScopesResult,
 	SearchResult,
 	SkippedEntry,
+	SyncIssue,
 	SyncReport,
+	SyncStatus,
 )
 from axc_wensuo.parsers import ParseError, find_section, parse_file, parser_version_for, remove_parsed_cache
 from axc_wensuo.rerank import Reranker, rerank_model_identity, rerank_ready
 from axc_wensuo.search import SearchEngine, SearchRequest, SearchResources
 from axc_wensuo.source import FileEntry, resolve_scope, scan, stat_changed
 from axc_wensuo.store import FailureRecord, IndexLock, Store
+from axc_wensuo.sync_state import index_status, require_complete, sync_stage
 from axc_wensuo.synonyms import load_synonyms
 from axc_wensuo.tokenizers import Tokenizer, get_tokenizer
 
@@ -62,6 +75,18 @@ class SearchOptions:
 	entry: str = 'api'
 	mode: str | None = None
 	expand_section: bool = False
+	strict: bool = False
+	record_gaps: bool = True
+	candidates: int | None = None
+	diagnostics: bool = False
+	missing_scope: str = 'global'
+
+	def __post_init__(self) -> None:
+		if self.entry not in ('api', 'cli'):
+			raise ConfigError('entry 必须是 api 或 cli；关闭缺口记录请使用 record_gaps=False')
+		for name in ('sync', 'strict', 'record_gaps', 'diagnostics', 'expand_section'):
+			if type(getattr(self, name)) is not bool:
+				raise ConfigError(f'{name} 必须是 bool')
 
 @dataclass(frozen=True)
 class ReadOptions:
@@ -70,6 +95,7 @@ class ReadOptions:
 	offset: int = 0
 	max_chars: int = 20000
 	sync: bool = True
+	expected_sha256: str | None = None
 
 @dataclass(frozen=True)
 class ListDocsOptions:
@@ -87,6 +113,7 @@ class _DocumentPayload:
 	aliases: tuple[str, ...]
 	scope: str
 	chunks: list[IndexedChunk]
+	doc_sha256: str
 
 @dataclass
 class _SyncState:
@@ -101,17 +128,26 @@ class _SyncState:
 def _runtime_errors(method):
 	"""Translate low-level failures. 转换底层异常为运行错误。"""
 	@wraps(method)
-	def wrapper(*args, **kwargs):
+	def wrapper(self, *args, **kwargs):
+		self._check_access()
+		if self._busy:
+			raise WenSuoRuntimeError('KnowledgeBase 不允许重入调用')
+		self._busy = True
 		try:
-			return method(*args, **kwargs)
+			return method(self, *args, **kwargs)
 		except (OSError, sqlite3.Error, ParseError) as exc:
 			raise WenSuoRuntimeError(f'{type(exc).__name__}: {exc}') from exc
+		finally:
+			self._busy = False
 	return wrapper
 
 class KnowledgeBase:
 	"""Local knowledge base over one folder. 一个目录对应的本地知识库。"""
 
 	def __init__(self, root: str | Path, *, config: Config | None = None) -> None:
+		self._owner = threading.current_thread()
+		self._busy = False
+		self._closed = False
 		self.root = Path(root).expanduser().resolve()
 		if not self.root.is_dir():
 			raise ConfigError(f'知识库根目录不存在：{self.root}')
@@ -123,11 +159,10 @@ class KnowledgeBase:
 			raise WenSuoRuntimeError(f'无法打开索引：{exc}') from exc
 		self._tokenizer: Tokenizer | None = None
 		self._embedder: Embedder | None = None
-		self._embedder_signature: tuple[int, int] | None = None
+		self._embedder_signature: tuple[tuple[int, int], ...] | None = None
 		self._reranker: Reranker | None = None
 		self._terms: dict[str, int] = {}
 		self._next_term_id = 1
-		self._closed = False
 
 	@classmethod
 	def open(cls, name: str) -> KnowledgeBase:
@@ -136,6 +171,7 @@ class KnowledgeBase:
 
 	@property
 	def tokenizer(self) -> Tokenizer:
+		self._check_access()
 		if self._tokenizer is None:
 			self._tokenizer = get_tokenizer(self.config.lexical.tokenizer)
 		return self._tokenizer
@@ -157,7 +193,11 @@ class KnowledgeBase:
 	def _dense_identity(self, config: Config) -> str | None:
 		if not config.dense.enabled:
 			return None
-		return model_identity(require_model(model_dir_for(config.dense, config.models_dir)))
+		identity = model_identity(require_model(model_dir_for(config.dense, config.models_dir)))
+		if self._embedder is not None and self._embedder.identity != identity:
+			self._embedder = None
+			self._embedder_signature = None
+		return identity
 
 	def _load_reranker(self, config: Config) -> Reranker | None:
 		if config.rerank.model_dir is None:
@@ -167,6 +207,7 @@ class KnowledgeBase:
 		return self._reranker
 
 	def model_dir(self) -> Path:
+		self._check_access()
 		return model_dir_for(self.config.dense, self.config.models_dir)
 
 	@_runtime_errors
@@ -176,14 +217,21 @@ class KnowledgeBase:
 		threads: int | None = None,
 		wait: bool = True,
 		progress: ProgressCallback | None = None,
+		strict: bool = False,
 	) -> SyncReport:
 		"""Run an explicit sync. 执行显式同步。"""
+		if type(strict) is not bool or type(wait) is not bool:
+			raise ConfigError('strict 和 wait 必须是 bool')
 		config = self.config.with_threads(threads)
 		lock = IndexLock(config.index_dir)
 		if not lock.acquire(60.0 if wait else 0.0):
-			raise WenSuoRuntimeError('索引正在被另一个进程写入，等待超时；请稍后重试')
+			raise SyncError('lock', [SyncIssue(None, '索引写锁获取失败；请稍后重试', 'lock')], may_have_changes=False)
 		try:
-			return self._sync(config, progress)
+			with sync_stage('sync'):
+				report = self._sync(config, progress)
+			if strict:
+				require_complete(index_status(self.store))
+			return report
 		finally:
 			lock.release()
 
@@ -194,27 +242,38 @@ class KnowledgeBase:
 				raise WenSuoRuntimeError('索引尚未建立，且另一个进程正在同步；请稍后重试')
 			return True
 		try:
-			self._sync(self.config, None)
+			with sync_stage('sync'):
+				self._sync(self.config, None)
 		finally:
 			lock.release()
 		return False
 
 	def _sync(self, config: Config, progress: ProgressCallback | None) -> SyncReport:
 		started = time.monotonic()
-		scan_result = scan(self.root, config)
+		with sync_stage('scan'):
+			with self.store.transaction():
+				self.store.set_meta_many({'sync_state': 'running_or_interrupted'})
+			scan_result = scan(self.root, config)
 		docs = self.store.all_docs()
 		present = set(scan_result.by_id())
 		deleted = sorted(set(docs) - present)
 		report = SyncReport(deleted=deleted, skipped=[item.doc_id for item in scan_result.skipped])
-		self._delete_documents(deleted, docs)
-		self._drop_stale_failures(present)
+		report.issues = [
+			SyncIssue(item.doc_id, item.reason, 'scan') for item in scan_result.skipped
+			if item.incomplete
+		]
+		with sync_stage('delete'):
+			self._delete_documents(deleted, docs)
+			self._drop_stale_failures(present)
 		chunk_signature = self._chunk_signature(config)
-		dense_identity, force_all = self._reindex_plan(config, chunk_signature)
+		with sync_stage('model'):
+			dense_identity, force_all = self._reindex_plan(config, chunk_signature)
 		jobs = self._collect_jobs(scan_result.files, docs, force_all)
 		self._load_terms()
 		state = _SyncState(config, chunk_signature, dense_identity, report, progress)
 		self._index_jobs(jobs, docs, state)
-		self._finish_sync(state, started)
+		with sync_stage('finalize'):
+			self._finish_sync(state, started)
 		return report
 
 	def _chunk_signature(self, config: Config) -> str:
@@ -244,9 +303,11 @@ class KnowledgeBase:
 			return
 		with self.store.transaction():
 			for doc_id in deleted:
-				self.store.delete_document(doc_id)
+				with sync_stage('delete', doc_id):
+					self.store.delete_document(doc_id)
 		for doc_id in deleted:
-			self._release_parsed_cache(docs[doc_id])
+			with sync_stage('delete', doc_id):
+				self._release_parsed_cache(docs[doc_id])
 
 	def _drop_stale_failures(self, present: set[str]) -> None:
 		"""Forget failures of files that are gone or excluded (FR-203). 删除已不存在或被排除文件的失败记录。"""
@@ -279,7 +340,8 @@ class KnowledgeBase:
 	def _index_jobs(self, jobs: list[FileEntry], docs: dict[str, dict], state: _SyncState) -> None:
 		total = len(jobs)
 		for done, entry in enumerate(jobs, start=1):
-			self._index_one(entry, docs.get(entry.doc_id), state)
+			with sync_stage('index', entry.doc_id):
+				self._index_one(entry, docs.get(entry.doc_id), state)
 			if state.progress is not None:
 				state.progress(done, total)
 
@@ -325,14 +387,10 @@ class KnowledgeBase:
 		return True
 
 	def _record_failure(self, entry: FileEntry, exc: ParseError) -> None:
-		try:
-			digest = file_sha256(entry.path)
-		except OSError:
-			digest = ''  # Unreadable: always retried. 读不了的文件每次同步都重试。
 		record = FailureRecord(
 			doc_id=entry.doc_id,
 			reason=str(exc),
-			sha256=digest,
+			sha256=exc.source_sha256,
 			parser_version=parser_version_for(entry.path.suffix),
 			size=entry.size,
 			mtime_ns=entry.mtime_ns,
@@ -342,7 +400,8 @@ class KnowledgeBase:
 			self.store.set_failure(record)
 
 	def _index_file(self, entry: FileEntry, config: Config, dense_identity: str | None) -> None:
-		parsed = parse_file(entry.path, entry.doc_id, index_dir=config.index_dir)
+		with sync_stage('parse', entry.doc_id):
+			parsed = parse_file(entry.path, entry.doc_id, index_dir=config.index_dir)
 		for warning in parsed.warnings:
 			logger.warning('%s：%s', entry.doc_id, warning)
 		scope = resolve_scope(entry.doc_id, parsed.scope_hint, config.scope_rules)
@@ -354,11 +413,15 @@ class KnowledgeBase:
 		)
 		chunks = build_chunks(parsed, scope, settings)
 		if config.dense.enabled:
-			self._assign_vectors(chunks, config, dense_identity)
+			with sync_stage('embedding', entry.doc_id):
+				self._assign_vectors(chunks, config, dense_identity)
 		if not chunks:
 			logger.warning('%s：解析结果为空，不产生段', entry.doc_id)
-		payload = _DocumentPayload(parsed.doc_title, tuple(parsed.tags), tuple(parsed.aliases), scope, chunks)
-		self._write_document(entry, payload)
+		payload = _DocumentPayload(
+			parsed.doc_title, tuple(parsed.tags), tuple(parsed.aliases), scope, chunks, parsed.source_sha256
+		)
+		with sync_stage('write', entry.doc_id):
+			self._write_document(entry, payload)
 
 	def _assign_vectors(self, chunks: list[IndexedChunk], config: Config, dense_identity: str | None) -> None:
 		hashes = [hashlib.sha256(chunk.index_text.encode()).hexdigest() for chunk in chunks]
@@ -373,6 +436,8 @@ class KnowledgeBase:
 		if not pending:
 			return
 		embedder = self._load_embedder(config)
+		if embedder.identity != dense_identity:
+			raise WenSuoRuntimeError('同步期间向量模型发生变化；请保持模型文件稳定后重试')
 		vectors = embedder.encode_documents([chunk.index_text for chunk, _ in pending])
 		cache_rows: list[tuple[str, bytes]] = []
 		for (chunk, text_sha), vector in zip(pending, vectors, strict=True):
@@ -415,7 +480,7 @@ class KnowledgeBase:
 			'aliases': json.dumps(_normalize_all(payload.aliases), ensure_ascii=False),
 			'size': entry.size,
 			'mtime_ns': entry.mtime_ns,
-			'sha256': file_sha256(entry.path),
+			'sha256': payload.doc_sha256,
 			'parser': parser_version_for(entry.path.suffix),
 			'modified_ts': entry.mtime_ns / 1e9,
 			'chunks': len(payload.chunks),
@@ -448,6 +513,8 @@ class KnowledgeBase:
 	def _finish_sync(self, state: _SyncState, started: float) -> None:
 		with self.store.transaction():
 			meta = {
+				'sync_state': 'complete',
+				'sync_issues': json.dumps([item.to_dict() for item in state.report.issues], ensure_ascii=False),
 				'chunk_sig': state.chunk_signature,
 				'built_at': dt.datetime.now().isoformat(timespec='seconds'),
 				'n_chunks': str(self.store.count_chunks()),
@@ -456,6 +523,9 @@ class KnowledgeBase:
 			if state.dense_identity is not None:
 				meta['dense_sig'] = state.dense_identity
 			self.store.set_meta_many(meta)
+		state.report.issues.extend(
+			SyncIssue(row['doc_id'], row['reason'], 'parse') for row in self.store.list_failures()
+		)
 		state.report.chunks_total = self.store.count_chunks()
 		state.report.seconds = round(time.monotonic() - started, 3)
 
@@ -470,13 +540,25 @@ class KnowledgeBase:
 	) -> SearchResult:
 		"""Search with optional filters. 检索，可带过滤条件。"""
 		opts = options or SearchOptions()
+		if opts.strict and not opts.sync:
+			raise ConfigError('strict=True 要求 sync=True')
 		filters = replace(opts.filters, scope=tuple(scope)) if scope else opts.filters
-		stale = self._auto_sync() if opts.sync else False
 		request = SearchRequest(
-			query, top_k, filters.normalized(), opts.min_score, opts.max_chars, opts.mode, stale, opts.expand_section
+			query=query, top_k=top_k, filters=filters.normalized(), min_score=opts.min_score,
+			max_chars=opts.max_chars, mode=opts.mode, expand_section=opts.expand_section,
+			candidates=opts.candidates, diagnostics=opts.diagnostics, missing_scope=opts.missing_scope,
 		)
-		result = self._engine(opts.mode).search(request)
-		if opts.entry != 'eval' and should_record(
+		with self._search_sync(opts) as stale:
+			request = replace(request, stale=stale)
+			with self.store.snapshot():
+				status = index_status(self.store)
+				if opts.strict:
+					require_complete(status)
+				if not self.store.has_index():
+					raise WenSuoRuntimeError('索引尚未建立；请先执行 sync()')
+				result = self._engine(opts.mode).search(request)
+				result.sync_status = status
+		if opts.record_gaps and should_record(
 			result_count=len(result.results), missing_identifiers=result.missing_identifiers
 		):
 			record_gap(
@@ -484,6 +566,27 @@ class KnowledgeBase:
 				GapQuery(query, filters.normalized(), opts.entry, len(result.results), result.missing_identifiers),
 			)
 		return result
+
+	@contextmanager
+	def _search_sync(self, options: SearchOptions) -> Iterator[bool]:
+		if not options.strict:
+			yield self._auto_sync() if options.sync else False
+			return
+		lock = IndexLock(self.config.index_dir)
+		if not lock.acquire(0):
+			raise SyncError('lock', [SyncIssue(None, '索引写锁获取失败', 'lock')], may_have_changes=False)
+		try:
+			with sync_stage('sync'):
+				self._sync(self.config, None)
+			yield False
+		finally:
+			lock.release()
+
+	@_runtime_errors
+	def sync_status(self) -> SyncStatus:
+		"""Inspect completeness without scanning or writing. 不扫描或写入地检查索引完整性。"""
+		with self.store.snapshot():
+			return index_status(self.store)
 
 	def _engine(self, mode: str | None) -> SearchEngine:
 		need_dense = mode is None or mode in ('dense', 'fused', 'rerank')
@@ -512,7 +615,12 @@ class KnowledgeBase:
 		path = self.root / row['path']
 		if not path.is_file():
 			return None
+		digest = file_sha256(path)
+		if opts.expected_sha256 is not None and opts.expected_sha256 != digest:
+			raise WenSuoRuntimeError(f'文档版本已变化：{doc_id}')
 		parsed = parse_file(path, doc_id, index_dir=self.config.index_dir)
+		if parsed.source_sha256 != digest or file_sha256(path) != digest:
+			raise WenSuoRuntimeError(f'读取期间文档发生变化：{doc_id}')
 		text = parsed.text
 		if section is not None:
 			found = find_section(parsed, [part.strip() for part in section.split(' > ')])
@@ -523,9 +631,10 @@ class KnowledgeBase:
 		next_offset = opts.offset + len(slice_text)
 		return ReadResult(
 			doc_id=doc_id,
-			doc_title=row['title'],
-			scope=row['scope'],
-			tags=json.loads(row['tags']),
+			doc_title=parsed.doc_title,
+			scope=resolve_scope(doc_id, parsed.scope_hint, self.config.scope_rules),
+			tags=parsed.tags,
+			doc_sha256=digest,
 			text=slice_text,
 			offset=opts.offset,
 			next_offset=None if next_offset >= len(text) else next_offset,
@@ -539,6 +648,7 @@ class KnowledgeBase:
 			return None
 		return ChunkDetail(
 			chunk_id=row['chunk_id'],
+			doc_sha256=row['doc_sha256'],
 			doc_id=row['doc_id'],
 			doc_title=row['doc_title'],
 			scope=row['scope'],
@@ -647,12 +757,27 @@ class KnowledgeBase:
 	def clear_gaps(self) -> int:
 		return self.store.clear_gaps()
 
+	def _check_access(self) -> None:
+		if threading.current_thread() is not self._owner:
+			raise WenSuoRuntimeError('KnowledgeBase 必须在创建线程中使用和关闭')
+		if self._closed:
+			raise WenSuoRuntimeError('KnowledgeBase 已关闭')
+
 	def close(self) -> None:
+		if threading.current_thread() is not self._owner:
+			raise WenSuoRuntimeError('KnowledgeBase 必须在创建线程中使用和关闭')
+		if self._busy:
+			raise WenSuoRuntimeError('操作进行中，不能关闭 KnowledgeBase')
 		if not self._closed:
 			self.store.close()
+			self._embedder = None
+			self._reranker = None
+			self._tokenizer = None
+			self._terms.clear()
 			self._closed = True
 
 	def __enter__(self) -> KnowledgeBase:
+		self._check_access()
 		return self
 
 	def __exit__(self, *exc_info: object) -> None:
@@ -667,12 +792,13 @@ def _format_modified(timestamp: float) -> str:
 def _directory_size(directory: Path) -> int:
 	return sum(path.stat().st_size for path in directory.rglob('*') if path.is_file())
 
-def _model_file_signature(model_dir: Path) -> tuple[int, int] | None:
+def _model_file_signature(model_dir: Path) -> tuple[tuple[int, int], ...] | None:
 	try:
-		stat = (Path(model_dir) / 'model.onnx').stat()
+		stats = [(Path(model_dir) / name).stat() for name in MODEL_FILENAMES]
 	except OSError:
 		return None
-	return (stat.st_mtime_ns, stat.st_size)
+	return tuple((stat.st_mtime_ns, stat.st_size) for stat in stats)
+
 
 
 __all__ = [

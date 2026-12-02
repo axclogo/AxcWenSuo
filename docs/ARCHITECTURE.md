@@ -69,7 +69,7 @@
 6. 每个文件的增删改在一个 `BEGIN IMMEDIATE` 事务内完成；失败文件写入失败记录并删除旧段。
 7. 收尾更新 `chunk_sig`、`dense_sig`、`built_at`、段数、`avgdl`。
 
-## 切段（版本 2）
+## 切段（版本 3，沿用版本 2 装箱规则）
 
 1. 按标题切成单元，单元末尾的分隔线丢弃。
 2. 内容短于 `min_chars` 的标题单元前并到它的第一个子章节，标题作为上下文跟着内容走。
@@ -132,3 +132,19 @@
 - 公开语料：`tests/fixtures/corpus/`（虚构内容），由 `tools/make_fixtures.py` 生成。
 - Docling 相关用例在未安装 `docs` 扩展时跳过；CI 另有一个安装 `docs` 扩展的任务。PDF 页码用例还需要版面模型资产，默认跳过。
 - 并发：两个进程同时同步、持锁查询 `stale`、索引完整性检查。
+
+
+## SDK 集成补充
+
+- `sync_state.py` 聚合同步完整性及结构化阶段错误，不承担同步或存储编排。
+- `meta.sync_state` 在同步写入前设为 running_or_interrupted，收尾设为 complete；
+  `meta.sync_issues` 存扫描入库问题，解析失败继续复用 failures。进程中断不清除标记。
+  旧索引无标记时报告 unknown；表结构不变。
+- 严格搜索持索引写锁完成同步、完整性检查及检索；普通搜索保留 stale 策略。
+  两种模式的检索读取都包在同一个 WAL 只读事务中，缺口记录在该读事务退出后执行。
+- SearchOptions 控制同步、严格策略、缺口记录、候选数量、诊断及缺失标识符检查范围，
+  不修改实例 Config。SearchHit/ChunkDetail 的来源哈希复用 docs.sha256。
+- 实例入口检查创建线程、关闭及重入状态；外部异步示例由单个工作线程管理完整生命周期，
+  不向引擎注入线程池或关闭 SQLite 线程检查。
+- 本次发现并修复多文件类型过滤 AND、跨表位置合并和 tokenizer 单独变化未重载问题。
+  完整契约及迁移见 USAGE 第 13 节、REQUIREMENTS 第 14 节。

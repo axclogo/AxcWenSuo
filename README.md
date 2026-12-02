@@ -108,7 +108,7 @@ with KnowledgeBase('~/Documents/知识库') as kb:
 
 | 文档 | 内容 |
 | --- | --- |
-| [使用指南](docs/USAGE.md) | 安装、模型、命令行、Python API、配置、过滤、评测、接入示例、常见问题 |
+| [使用指南](docs/USAGE.md) | 安装、模型、命令行、Python API、配置、过滤、评测、SDK 集成契约与 0.3.0 迁移提示词 |
 | [实现说明](docs/ARCHITECTURE.md) | 模块划分、索引结构、同步流程、检索流水线、不变量 |
 | [需求文档](docs/REQUIREMENTS.md) | 全部行为的唯一依据，含验收标准和调参记录 |
 | [开发红线](docs/CODE_POLICY.md) | 代码质量、失败策略、模块边界 |

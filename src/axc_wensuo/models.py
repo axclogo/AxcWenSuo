@@ -40,20 +40,21 @@ class Location:
 	def union(self, other: Location) -> Location:
 		"""Merge two locations. 合并两个位置。"""
 		if other is None or other.kind != self.kind:
-			return self
+			return Location('section')
+		if self.kind == 'sheet' and self.sheet != other.sheet:
+			return Location('section')
 		if self.kind in ('lines', 'page', 'slide'):
-			return Location(
-				kind=self.kind,
-				start=min(self.start or 0, other.start or 0),
-				end=max(self.end or 0, other.end or 0),
-			)
+			if any(value is None for value in (self.start, self.end, other.start, other.end)):
+				return Location('section')
+			return Location(kind=self.kind, start=min(self.start, other.start), end=max(self.end, other.end))
 		if self.kind == 'sheet':
-			same_sheet = self.sheet == other.sheet
+			if not self.sheet or any(value is None for value in (
+				self.row_start, self.row_end, other.row_start, other.row_end
+			)):
+				return Location('section')
 			return Location(
-				kind='sheet',
-				sheet=self.sheet if same_sheet else (self.sheet or other.sheet),
-				row_start=min(self.row_start or 0, other.row_start or 0),
-				row_end=max(self.row_end or 0, other.row_end or 0),
+				kind='sheet', sheet=self.sheet,
+				row_start=min(self.row_start, other.row_start), row_end=max(self.row_end, other.row_end),
 			)
 		return self
 
@@ -97,6 +98,7 @@ class SearchHit:
 	text: str
 	truncated: bool = False
 	expanded: bool = False
+	doc_sha256: str = ''
 
 	def to_dict(self) -> dict[str, Any]:
 		return {
@@ -112,7 +114,51 @@ class SearchHit:
 			'text': self.text,
 			'truncated': self.truncated,
 			'expanded': self.expanded,
+			'doc_sha256': self.doc_sha256,
 		}
+
+@dataclass(frozen=True)
+class SyncIssue:
+	"""One indexing issue. 一个入库问题。"""
+
+	doc_id: str | None
+	reason: str
+	stage: str
+
+	def to_dict(self) -> dict[str, Any]:
+		return {'doc_id': self.doc_id, 'reason': self.reason, 'stage': self.stage}
+
+@dataclass
+class SyncStatus:
+	"""Persisted index completeness, not source freshness. 索引完整性，不代表源文件新鲜度。"""
+
+	state: str
+	incomplete: bool
+	issues: list[SyncIssue] = field(default_factory=list)
+
+	def to_dict(self) -> dict[str, Any]:
+		return {'state': self.state, 'incomplete': self.incomplete, 'issues': [item.to_dict() for item in self.issues]}
+
+@dataclass
+class SearchDiagnostics:
+	"""Observed retrieval work. 实际执行的检索工作。"""
+
+	mode: str
+	candidates: int
+	filters: dict[str, Any]
+	missing_scope: str
+	lexical_candidates: int = 0
+	dense_candidates: int = 0
+	unique_candidates: int = 0
+	rerank_enabled: bool = False
+	rerank_executed: bool = False
+	rerank_inputs: int = 0
+	returned: int = 0
+
+	def to_dict(self) -> dict[str, Any]:
+		from dataclasses import asdict
+
+		return asdict(self)
 
 @dataclass
 class SearchResult:
@@ -122,6 +168,8 @@ class SearchResult:
 	identifiers: list[str]
 	missing_identifiers: list[str]
 	results: list[SearchHit] = field(default_factory=list)
+	sync_status: SyncStatus | None = None
+	diagnostics: SearchDiagnostics | None = None
 
 	def to_dict(self) -> dict[str, Any]:
 		return {
@@ -132,6 +180,8 @@ class SearchResult:
 			'identifiers': list(self.identifiers),
 			'missing_identifiers': list(self.missing_identifiers),
 			'results': [hit.to_dict() for hit in self.results],
+			'sync_status': self.sync_status.to_dict() if self.sync_status is not None else None,
+			'diagnostics': self.diagnostics.to_dict() if self.diagnostics is not None else None,
 		}
 
 @dataclass
@@ -146,6 +196,7 @@ class ChunkDetail:
 	location: Location
 	ordinal: int
 	text: str
+	doc_sha256: str = ''
 
 	def to_dict(self) -> dict[str, Any]:
 		# No query, so no rank; score and sources are empty. 没有查询，因此没有 rank；score 与 sources 为空。
@@ -163,6 +214,7 @@ class ChunkDetail:
 			'text': self.text,
 			'truncated': False,
 			'expanded': False,
+			'doc_sha256': self.doc_sha256,
 		}
 
 @dataclass
@@ -174,6 +226,7 @@ class ReadResult:
 	text: str
 	offset: int
 	next_offset: int | None
+	doc_sha256: str = ''
 
 	def to_dict(self) -> dict[str, Any]:
 		return {
@@ -185,6 +238,7 @@ class ReadResult:
 			'text': self.text,
 			'offset': self.offset,
 			'next_offset': self.next_offset,
+			'doc_sha256': self.doc_sha256,
 		}
 
 @dataclass
@@ -219,6 +273,11 @@ class SyncReport:
 	failed: list[str] = field(default_factory=list)
 	chunks_total: int = 0
 	seconds: float = 0.0
+	issues: list[SyncIssue] = field(default_factory=list)
+
+	@property
+	def complete(self) -> bool:
+		return not self.failed and not self.issues
 
 	def to_dict(self) -> dict[str, Any]:
 		return {
@@ -230,6 +289,8 @@ class SyncReport:
 			'failed': list(self.failed),
 			'chunks_total': self.chunks_total,
 			'seconds': self.seconds,
+			'complete': self.complete,
+			'issues': [issue.to_dict() for issue in self.issues],
 		}
 
 @dataclass

@@ -13,8 +13,8 @@ from typing import Any
 
 import filelock
 
-from axc_wensuo.errors import WenSuoRuntimeError
-from axc_wensuo.models import Location
+from axc_wensuo.errors import SyncError, WenSuoRuntimeError
+from axc_wensuo.models import Location, SyncIssue
 
 SCHEMA_VERSION = 3
 DB_NAME = 'index.sqlite'
@@ -150,6 +150,8 @@ class IndexLock:
 			self._lock.acquire(timeout=timeout)
 		except filelock.Timeout:
 			return False
+		except OSError as exc:
+			raise SyncError('lock', [SyncIssue(None, str(exc), 'lock')], may_have_changes=False) from exc
 		return True
 
 	def release(self) -> None:
@@ -170,13 +172,17 @@ class Store:
 		self.index_dir.mkdir(parents=True, exist_ok=True)
 		self.path = self.index_dir / DB_NAME
 		self.conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
-		self.conn.row_factory = sqlite3.Row
-		self.conn.execute('PRAGMA busy_timeout=10000')
-		self.conn.execute('PRAGMA synchronous=NORMAL')
-		self.conn.execute('PRAGMA temp_store=MEMORY')
-		self.conn.execute('PRAGMA cache_size=-32000')
-		self._retry_locked(lambda: self.conn.execute('PRAGMA journal_mode=WAL'))
-		self._init_schema()
+		try:
+			self.conn.row_factory = sqlite3.Row
+			self.conn.execute('PRAGMA busy_timeout=10000')
+			self.conn.execute('PRAGMA synchronous=NORMAL')
+			self.conn.execute('PRAGMA temp_store=MEMORY')
+			self.conn.execute('PRAGMA cache_size=-32000')
+			self._retry_locked(lambda: self.conn.execute('PRAGMA journal_mode=WAL'))
+			self._init_schema()
+		except (sqlite3.Error, WenSuoRuntimeError, ValueError):
+			self.conn.close()
+			raise
 
 	def _init_schema(self) -> None:
 		version = self._schema_version()
@@ -239,6 +245,16 @@ class Store:
 		else:
 			self.conn.execute('COMMIT')
 
+
+	@contextmanager
+	def snapshot(self) -> Iterator[None]:
+		"""Keep all retrieval reads in one WAL snapshot. 全部检索读取共享一个 WAL 快照。"""
+		self.conn.execute('BEGIN')
+		try:
+			self.conn.execute('SELECT COUNT(*) FROM meta').fetchone()
+			yield
+		finally:
+			self.conn.execute('ROLLBACK')
 
 	def get_meta(self, key: str, default: str | None = None) -> str | None:
 		row = self.conn.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
@@ -360,7 +376,7 @@ class Store:
 		row = self.conn.execute(
 			"""
 			SELECT c.chunk_id, c.doc_id, d.title AS doc_title, c.scope, c.title_path, c.location, c.ordinal,
-			       c.text, c.modified_ts
+			       c.text, c.modified_ts, d.sha256 AS doc_sha256
 			FROM chunks AS c JOIN docs AS d ON d.doc_id = c.doc_id
 			WHERE c.chunk_id = ?
 			""",
@@ -511,6 +527,14 @@ class Store:
 		return [row['run'] for row in rows]
 
 
+	def filtered_ident_runs(self, identifier: str, where_sql: str, params: list[Any]) -> list[str]:
+		clause = f'AND {where_sql}' if where_sql else ''
+		rows = self.conn.execute(
+			f'SELECT DISTINCT i.run FROM chunk_ident i JOIN chunks c ON c.id = i.chunk_pk '
+			f'WHERE instr(i.run, ?) > 0 {clause}', [identifier, *params],
+		)
+		return [row['run'] for row in rows]
+
 	def get_failure(self, doc_id: str) -> dict[str, Any] | None:
 		row = self.conn.execute('SELECT * FROM failures WHERE doc_id = ?', (doc_id,)).fetchone()
 		return dict(row) if row is not None else None
@@ -606,7 +630,7 @@ class Store:
 			rows = self.conn.execute(
 				f"""
 				SELECT c.id, c.chunk_id, c.doc_id, d.title AS doc_title, c.scope, c.title_path, c.location,
-				       c.ordinal, c.text, c.index_text, c.modified_ts
+				       c.ordinal, c.text, c.index_text, c.modified_ts, d.sha256 AS doc_sha256
 				FROM chunks AS c JOIN docs AS d ON d.doc_id = c.doc_id
 				WHERE c.id IN ({placeholders})
 				""",

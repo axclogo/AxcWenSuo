@@ -45,6 +45,14 @@ jobs:
             echo "::error title=pytest exit $status::$(tail -n 40 pytest.log | tr -d '\r' | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
           fi
           exit $status
+      - name: Build source distribution and wheel
+        run: uv build
+      - name: Install and test the wheel
+        shell: bash
+        run: |
+          uv pip install --no-deps --reinstall dist/*.whl
+          uv run --no-sync python -c "import axc_wensuo, importlib.metadata; from pathlib import Path; assert 'site-packages' in Path(axc_wensuo.__file__).parts; assert axc_wensuo.__version__ == importlib.metadata.version('axc-wensuo')"
+          uv run --no-sync pytest -q -rfE
   docs-extra:
     name: Test docs extra (Docling)
     runs-on: ubuntu-latest

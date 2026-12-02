@@ -5,6 +5,35 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- SDK 严格同步/搜索：`sync(strict=True)`、`SearchOptions(strict=True)`、结构化 `SyncError`。
+- 持久化同步完成状态、`sync_status()`、结果完整性状态与同步报告问题详情；与 stale 分离。
+- 请求级 candidates、可选检索诊断、record_gaps 开关、按过滤范围检查缺失标识符。
+- doc_ids 精确集合过滤和 tags_any 任意标签过滤；来源 doc_sha256 与 read 期望版本检查。
+- `.py/.js/.ts/.json/.yaml/.yml/.toml/.rst` 纯文本支持及显式 include 的不支持格式报告。
+- 宿主异步封装示例，覆盖排队、取消、后台失败及关闭收尾；SDK 公开契约与回归测试。
+
+### Fixed
+- 非法请求在同步前校验，避免先发生索引写入或被模型缺失错误遮盖。
+- 解析失败缓存关联实际尝试解析的字节，文件在解析期间更新后不会误缓存新内容的失败。
+- 同步按模型内容身份失效已加载编码器，即使大小/mtime 未变也会正确重载。
+- 删除失败补充文件上下文，已知 ONNX 原生异常转换为领域运行错误并保留原因。
+- 异步宿主示例及时释放取消后完成的成功结果，关闭时汇总后台与关闭错误。
+- 多文件类型过滤改为 OR，避免多个后缀互相排斥。
+- 搜索使用单一 WAL 读快照，避免并发写入造成召回和结果组装跨版本。
+- 跨位置类型/工作表扩展使用 section 位置，避免生成错误的精确范围。
+- tokenizer.json 单独变化时重新加载向量编码器，保持模型身份与资源一致。
+- 重排配置缺少阈值时即使候选为空也明确报错。
+
+### Changed
+- 移除 entry=eval 的搜索兼容分支；record_gaps 统一控制缺口写入，entry 只接受 api/cli；基准脚本同步迁移。
+- 明确拒绝跨线程、重入、进行中关闭及关闭后操作；保留 SQLite 线程检查。
+- 无同步搜索在未建立索引、向量缺失或模型身份不符时失败，不返回不完整的普通成功结果。
+- JSON schema 1 新增字段；SQLite schema 不变，旧索引首次同步前完整性未知。切段版本升为 3，首次同步重建位置数据并复用向量缓存。
+- read 元信息来自当前读取文件；文档哈希取实际解析的源字节，Docling 转换期间变更明确失败。
+
 ## [0.2.1] - 2026-12-02
 
 ### Changed
@@ -82,7 +111,8 @@
   `tools/export_embedder.py` 本地导出，或临时关闭 `dense`。
 - Docling 解析路径未进入默认 CI（依赖体积大），维护者需在本地安装 `docs` 扩展后运行 `tests/test_docling.py`。
 
-[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/axclogo/AxcWenSuo/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.2.1
 [0.2.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.2.0
 [0.1.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.1.0

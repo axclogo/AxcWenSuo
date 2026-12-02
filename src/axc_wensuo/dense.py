@@ -13,7 +13,7 @@ import numpy as np
 
 from axc_wensuo import embedder_meta
 from axc_wensuo.config import DenseConfig
-from axc_wensuo.errors import WenSuoRuntimeError
+from axc_wensuo.errors import WenSuoRuntimeError, onnx_errors
 from axc_wensuo.filters import Filters
 from axc_wensuo.hashing import file_sha256
 from axc_wensuo.store import Store
@@ -62,9 +62,10 @@ class Embedder:
 		if threads is not None and threads > 0:
 			options.intra_op_num_threads = threads
 		options.inter_op_num_threads = 1
-		self.session = ort.InferenceSession(
-			str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
-		)
+		with onnx_errors():
+			self.session = ort.InferenceSession(
+				str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
+			)
 		self.tokenizer = HFTokenizer.from_file(str(directory / 'tokenizer.json'))
 		self.input_names = {item.name for item in self.session.get_inputs()}
 		outputs = self.session.get_outputs()
@@ -100,7 +101,8 @@ class Embedder:
 		feeds: dict[str, np.ndarray] = {'input_ids': input_ids, 'attention_mask': attention}
 		if 'token_type_ids' in self.input_names:
 			feeds['token_type_ids'] = np.zeros_like(input_ids)
-		outputs = self.session.run([self.output_name], feeds)[0]
+		with onnx_errors():
+			outputs = self.session.run([self.output_name], feeds)[0]
 		return np.asarray(outputs, dtype=np.float32)
 
 	def _encode_window(self, ids: list[int]) -> list[int]:

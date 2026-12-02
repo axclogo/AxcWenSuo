@@ -52,16 +52,22 @@ def remove_parsed_cache(index_dir: str | Path, sha256: str, parser_version: str)
 		return False
 	return True
 
-def parse_docling(doc_id: str, path: Path, index_dir: Path) -> ParsedDocument:
+def parse_docling(
+	doc_id: str, path: Path, index_dir: Path, *, source_sha256: str | None = None
+) -> ParsedDocument:
 	"""Parse one file through Docling. 通过 Docling 解析单个文件。"""
 	if not docling_available():
 		raise WenSuoRuntimeError('缺少 docs 扩展：请安装 docling（pip install "axc-wensuo[docs]"）后重试')
 	digest = file_sha256(path)
+	if source_sha256 is not None and digest != source_sha256:
+		raise WenSuoRuntimeError('解析前源文件发生变化，请重试')
 	cache_file = parsed_cache_path(index_dir, digest, cache_version())
 	if cache_file.is_file():
 		return _read_cache(cache_file, doc_id)
 	document = _convert(path)
 	parsed = _build(doc_id, path.suffix.lower(), document)
+	if file_sha256(path) != digest:
+		raise WenSuoRuntimeError('解析期间源文件发生变化，请重试')
 	_write_cache(cache_file, parsed)
 	return parsed
 

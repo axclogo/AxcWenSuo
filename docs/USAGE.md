@@ -8,7 +8,7 @@
 需要 Python 3.11 ~ 3.13，推荐用 [uv](https://docs.astral.sh/uv/)。
 
 ```bash
-uv add axc-wensuo              # 核心：Markdown、TXT、CSV/TSV
+uv add axc-wensuo              # 核心：Markdown、TXT、CSV/TSV 及基础源码/配置文本
 uv add "axc-wensuo[docs]"      # 另加 PDF、DOCX、PPTX、XLSX、HTML 解析
 ```
 
@@ -290,3 +290,290 @@ ws eval eval/queries.jsonl --modes lexical,dense,fused --k 5 --format json
 | `索引版本不兼容` | 删除索引目录（默认 `<根目录>/.wensuo/`）后重新同步 |
 | 结果带 `stale: true` | 另一个进程正在同步，本次用的是已有索引；稍后再查即可 |
 | 搜不到但确定有 | 看 `missing_identifiers` 和 `ws gaps`；加同义词，或用 `--expand-section` 看完整章节 |
+
+## 13. Python SDK 宿主集成契约
+
+本节对应需求 SDK-01～SDK-09。以下能力从 0.3.0 起提供，0.2.1 不具备这些接口。
+
+### 13.1 诉求评估与接口选择
+
+| 诉求 | 0.2.1 行为与分类 | 本次处理 |
+| --- | --- | --- |
+| 完整同步才可查询 | 解析失败隔离、锁冲突读旧索引是已有策略；缺少独立完整性状态 | 接受新增严格策略：`sync(strict=True)`、`SearchOptions(strict=True)`、`sync_status()` |
+| 线程与异步 | 实例绑定创建线程是设计限制，跨线程 SQLite 错误不是线程安全承诺 | 增加明确的生命周期错误；提供可测试的宿主异步示例，不增加 SDK 异步框架 |
+| 最终排名与分数 | 标识符分层及重排导致 score 不单调，属于既有排名设计 | 明确 `results` 和 `rank` 权威性，补契约测试，不增加重复的排名字段 |
+| 请求参数与诊断 | 候选数量仅在配置中，诊断不足 | 接受 `candidates`、`diagnostics`；空结果保留完整状态 |
+| 过滤 | doc_id 集合、标签 OR 为新需求；多文件类型被 AND 连接是缺陷 | 接受 `doc_ids`、`tags_any`、`missing_scope`；修复扩展名 OR |
+| 自定义 metadata | 当前仅 title/tags/aliases/scope 有索引语义 | 本次不新增。需要先定义各格式注入来源、类型与更新规则，不能将任意字典隐式塞入索引 |
+| 出处与版本 | 原有 ID、位置与截断字段已具备；缺少源版本关联 | 接受 `doc_sha256`、`ReadOptions(expected_sha256=...)`，修复跨工作表位置合并 |
+| 查询副作用 | `sync=False` 仍会写 gaps 是已确认行为 | 接受独立 `record_gaps=False`；不提供物理只读连接 |
+| 基础文本格式 | 原先仅 TXT 等少量核心格式 | 接受八种文本扩展名；明确 include 命中不支持格式的跳过原因 |
+
+### 13.2 同步完整性与严格查询
+
+```python
+from axc_wensuo import KnowledgeBase, SearchOptions, SyncError
+
+with KnowledgeBase('/data/docs') as kb:
+	try:
+		result = kb.search('user_id 字段', options=SearchOptions(strict=True, diagnostics=True))
+	except SyncError as exc:
+		print(exc.stage, exc.may_have_changes)
+		for issue in exc.issues:
+			print(issue.doc_id, issue.stage, issue.reason)
+		raise
+	print(result.sync_status.to_dict())
+```
+
+严格搜索在同一把索引写锁内执行“同步 → 检查完整性 → 查询”，锁立即获取失败就抛错。
+`strict=True` 与 `sync=False` 组合报 `ConfigError`。显式 `sync(strict=True)` 默认最多等锁 60 秒，
+`wait=False` 则立即失败。`SyncError` 继承 `WenSuoRuntimeError`，可用 `to_dict()` 取得结构化错误；
+配置/参数错误仍是 `ConfigError`。阶段包括 `lock/scan/delete/model/parse/embedding/index/write/finalize/sync/completeness`。
+结构非法的请求在同步前拒绝。解析失败汇总在 `completeness` 错误中，每个 issue 自带 `parse` 阶段；只获取锁失败时 `may_have_changes=False`，
+其他阶段保守标记为 True，它不代表已改动文件的精确清单。
+
+普通模式保留解析失败隔离。两个状态要分别读取：
+
+- `stale=True`：本次自动同步未拿到锁，使用已经存在的索引。
+- `sync_status.incomplete=True`：索引尚未建立、旧索引完整性未知、同步未完成，或存在未成功入库资料。
+- `sync_status.state`：`not_built`、`unknown`、`running_or_interrupted`、`complete`。最后一个只说明同步收尾完成，
+  仍需看 `incomplete` 和 `issues`，因为解析失败可以被隔离。
+- `sync_status.issues`：文件、原因和阶段。解析失败、缺少 docs 扩展、取不到文件信息、显式 include 命中的
+  不支持格式都使严格模式失败。用户配置的 include/exclude、大小限制、隐藏文件等收纳规则仍然有效。
+  空文档按既有规则入库为零段，不视作解析失败；完整不等于任何问题都有答案。
+
+可通过公开 API 拆开管理同步与查询：
+
+```python
+with KnowledgeBase('/data/docs') as kb:
+	report = kb.sync(strict=True)
+	assert report.complete
+	status = kb.sync_status()  # 不扫描，不写入
+	result = kb.search('部署', options=SearchOptions(sync=False, record_gaps=False))
+```
+
+拆开的三次调用**不具备跨调用的原子性**：其他写入者可能在中间提交。需要一次调用保障时使用严格搜索。
+所有搜索在单个 SQLite WAL 读快照内读取完整性状态、两路召回、分层及结果正文；普通模式允许其他进程
+在此期间继续提交，严格搜索则一直持写锁。保证只覆盖遵守索引锁的文索写入者，不包括外部直接修改数据库，
+也不是整个文件系统的快照。宿主若要求所有源文件来自同一发布版本，应在独立目录准备完毕后交付给引擎。
+
+事务边界：单篇文档的删除旧段、写入新段、倒排和标签更新原子提交；解析失败记录及旧段删除也是原子操作。
+整次同步不回滚此前已提交的文件，向量和解析缓存也可能先写入。同步开始写入未完成标记，收尾才标记完成；
+异常/进程中断后重新打开仍会看到未完成状态，下一次同步可继续修复。锁释放不代表同步成功。
+`sync=False` 只跳过同步，不证明源文件未变化；无已建索引时报错。
+
+### 13.3 线程、取消与关闭
+
+实例只能在创建它的线程里使用和关闭，也不能从 progress 回调重入同一实例。跨线程、重入、关闭后调用
+均明确抛 `WenSuoRuntimeError`；`close()` 同线程幂等，进行中不能关闭。关闭数据库后释放模型引用。
+建议每个工作线程复用一个实例；需要并行时每个线程各自创建实例，模型内存也各占一份。
+
+最简单的异步调用是在同一个同步函数里完成全部生命周期：
+
+```python
+import asyncio
+from axc_wensuo import KnowledgeBase, SearchOptions
+
+def search_in_worker(root, query):
+	with KnowledgeBase(root) as kb:
+		return kb.search(query, options=SearchOptions(strict=True))
+
+async def search_async(root, query):
+	return await asyncio.to_thread(search_in_worker, root, query)
+```
+
+不能先在事件循环线程创建 kb，再 `to_thread(kb.search, ...)`。上述示例每次加载实例；
+长期复用、限制排队及可靠关闭的完整宿主封装见 [examples/async_sdk.py](../examples/async_sdk.py)，
+它只依赖 Python 标准库，测试覆盖创建、使用、关闭同线程，以及排队、取消和后台失败。
+
+```python
+import asyncio
+from examples.async_sdk import AsyncSearch  # 将仓库示例复制到宿主工程；不属于安装包 API
+
+async def main():
+	async with AsyncSearch('/data/docs', max_pending=8) as host:
+		result = await host.search('部署流程')
+		print(result.to_dict())
+
+asyncio.run(main())
+```
+
+该封装绑定一个事件循环，单工作线程串行处理，最多 8 个已提交任务（含执行中任务），超出者在事件循环等待。
+等待空位时取消不会提交工作；提交之后超时/取消只停止调用方等待，已排队和执行中的同步、推理、数据库操作
+继续执行，仍可能修改索引或 gaps。`aclose()` 拒绝新请求，把关闭操作排在已提交工作之后，等待线程结束；
+被取消等待的查询若在后台失败，关闭时与关闭错误一起通过异常组报告（普通异常为 `ExceptionGroup`）；
+取消后成功完成的结果会及时释放。不要用超时后立即 `kb.close()` 清理后台工作。
+关闭前应停止生产请求，并 await 已取消的调用方任务，使取消处理完成。
+若 `aclose()` 自身被取消，收尾任务继续运行，宿主必须再次 `await host.aclose()` 后再关闭事件循环。
+SDK 没有抢占式终止推理、同步或数据库操作的接口。
+
+### 13.4 排名、候选数与诊断
+
+`results` 的数组顺序和连续的 `rank=1,2,...` 是最终权威排名。下游保存 rank 并按它展示；
+不要按 score 重新排序，也不要把不同查询的 rank 或融合分混在一起排序。
+
+| 场景 | score | min_score |
+| --- | --- | --- |
+| lexical / dense / fused（无重排） | 加权 RRF 融合分，含关键词头名加分；不是原始 BM25 或余弦分 | 只允许 None；0 和正数均报错 |
+| 启用重排 | 校准概率 p；最终排序还受标识符层和名次融合影响 | None 取配置，再取模型默认值；都缺失时报错。0 是显式零阈值，正数过滤 p 小于该值的结果 |
+
+重排概率可按模型校准前提作阈值，不能假定它跨模型、跨领域具有相同置信度。`sources.lexical/dense`
+表示各路召回名次，`sources.rerank` 为概率。启用重排后高概率结果也可能排在低概率结果之后，属于公开契约。
+
+```python
+result = kb.search('部署', top_k=8, options=SearchOptions(
+	candidates=100,
+	diagnostics=True,
+	filters=Filters(doc_ids=('手册/部署.md', '手册/升级.md')),
+))
+print(result.diagnostics.to_dict())
+print(result.sync_status.to_dict())
+```
+
+`candidates` 是两路**各自**召回上限，候选并集最多是其两倍；`rerank.top_k` 是实例配置的重排输入上限，
+搜索 `top_k` 是最终返回上限，受每文档限段和概率阈值影响，可能不足。请求覆盖不会修改共享配置。
+诊断包含实际 `mode`、请求候选上限、两路实际候选数、去重候选数、`rerank_enabled`、
+`rerank_executed`、`rerank_inputs`、`returned`、规范化过滤条件及标识符检查范围。
+无候选时重排可以已启用但未执行。空结果仍保留 `stale/score_kind/missing_identifiers/sync_status/diagnostics`。
+
+### 13.5 过滤与元数据边界
+
+```python
+filters = Filters(
+	doc_ids=('手册/部署.md', '手册/升级.md'),  # 精确匹配，单个 ID 用单元素元组
+	tags=('生产', '已审核'),                 # 全部满足
+	tags_any=('运维', '开发'),               # 至少一个满足
+	file_types=('md', 'txt'),                # 任一种格式
+)
+result = kb.search('user_id', options=SearchOptions(filters=filters, missing_scope='filtered'))
+```
+
+不同字段之间全部为 AND；scope、doc_ids、file_types、tags_any 内部为 OR；tags 内部为 AND。
+空集合表示不限制，不表示匹配空集。doc_ids 按 NFC 归一、区分大小写的完整相对路径匹配；
+`%/_` 没有通配符意义。不支持的字段由构造函数明确抛 TypeError，非法类型抛 ConfigError，不做静默忽略。
+所有条件在两路召回取 candidates 之前生效，不是结果后过滤。
+
+自定义 metadata 的等值、集合操作本次不支持。Markdown 头部的 title/aliases 参与关键词元信息，
+标签写入 `doc_tags`，scope 根据既定规则确定；其他头部字段不进入可查询元数据索引。
+SDK 也没有运行期替某篇文件附加任意 metadata 的接口。scope/tags 是内容过滤，不提供认证或授权，
+宿主不能将其当作安全隔离边界。
+
+`missing_scope='global'` 是默认值：在整个索引中查找标识符，即使当前过滤集合没有它也不报缺失。
+`'filtered'` 则在过滤后的**全部段**内检查，不只看召回候选或 top-k；过滤后没有任何段时会将所有查询标识符列为缺失。
+
+### 13.6 出处、版本和阅读
+
+每个命中始终带 doc_id、chunk_id、title_path、location、truncated、expanded、doc_sha256。
+`doc_sha256` 是源文件字节的 SHA-256；search/show 使用索引记录的版本，read 使用实际读取的版本。
+不改变既有 chunk_id 算法。更新后未变段可以保留 chunk_id，但整篇文档哈希仍会变化。
+
+```python
+hit = result.results[0]
+current = kb.read(hit.doc_id, options=ReadOptions(expected_sha256=hit.doc_sha256))
+# 版本不同抛 WenSuoRuntimeError；对象已删除/不在索引中时返回 None。
+```
+
+`show()` 不自动同步，返回当前索引中的该段；同步替换/删除后旧 chunk_id 返回 None。
+`read()` 默认先同步后读当前源文件；`sync=False` 也读源文件，不是历史版本读取接口。
+返回标题/标签来自这次解析的文件，哈希与正文关联；读前后检测到文件变化会报错。
+这不是源文件锁或历史版本存储，需要历史内容的宿主应自行按哈希保留文件。
+
+章节扩展保留命中段的 chunk_id、rank、score，正文为同 title_path 的连续段拼接，location 为整段扩展范围；
+max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆盖扩展全文，不是截断片段的精确范围。
+不同位置类型或不同工作表无法形成单一精确范围时使用 `{'kind': 'section'}`，不伪造页码或跨表行号。
+
+### 13.7 查询副作用与迁移
+
+`SearchOptions(sync=False, record_gaps=False)` 在已初始化实例上的搜索不写索引、解析缓存、gaps，
+`entry` 仅用于标识 api/cli 来源，不控制写入；`entry='eval'` 等非法值直接抛 ConfigError。
+正式 `kb.evaluate()` / `ws eval` 仍然不记录缺口。搜索仍会读取配置资源、模型、SQLite 并可能加载模型到内存；
+索引不存在、向量检索时索引任一段缺向量或模型身份不符时明确报错，使用显式 `sync()` 修复。
+
+| 操作 | 可能的写入或其他副作用 |
+| --- | --- |
+| 构造 KnowledgeBase | 创建索引目录、初始化 SQLite/schema、管理 WAL/SHM |
+| 默认 search / read / list_docs / list_scopes | 自动同步、索引和缓存写入、解析警告日志；search 还可能写 gaps |
+| search(sync=False) | 仍可能写 gaps；与是否有结果无关，缺失标识符也会触发 |
+| search(sync=False, record_gaps=False) | 查询代码无数据库/解析缓存/缺口写入；无主动日志输出 |
+| read(sync=False) | 仍可能生成 Docling 解析缓存，不属于无写入搜索选项 |
+| close() | 关闭 SQLite 可能触发 WAL 清理或检查点；释放模型引用 |
+
+本次不提供物理只读连接，不承诺构造到关闭全过程零文件写入，也不使用 `immutable=1` 绕过活动 WAL 的一致性。
+宿主需要只读挂载支持时，应另行定义索引发布及 WAL 生命周期契约。
+
+迁移注意：
+
+1. 默认解析失败隔离、自动同步策略不变；需要强完整性的宿主主动启用 strict。
+2. JSON schema 仍为 1，新增返回字段为兼容扩展；严格限制字段集合的消费者需接受新增字段。
+3. SQLite 表结构版本不变，不需要删库迁移；旧索引首次同步前完整性标为 unknown。
+   切段版本升为 3 以修正位置合并，首次同步自动重新切段，未变文本的向量复用缓存。
+4. 多个 file_types 改为符合语义的 OR，可能比旧版本返回更多结果。
+5. 新增 `.py/.js/.ts/.json/.yaml/.yml/.toml/.rst` 默认按纯文本收纳，保留行号，无语言语法分析；
+   宿主可配置 include/exclude 控制范围。`wensuo.yaml`、`synonyms.yaml` 仍排除。
+6. 跨线程、重入、关闭后调用更早得到领域错误；`sync=False` 且未建索引、缺向量时也会明确失败。
+7. 文档哈希复用现有索引字段；向量模型两份文件任一变化都会触发编码器重新加载。
+8. 原来用 `entry='eval'` 关闭搜索缺口记录的调用方必须改为 `record_gaps=False`，不提供兼容分支。
+
+
+本次本机关键词基准（单线程、2,500 段、200 查询；命令为
+`python tools/bench.py --chunks 2500 --queries 200 --threads 1 --sync-files 10000 --json`）：
+
+| 指标 | 0.2.1 基线 | 本次修改 |
+| --- | --- | --- |
+| 查询 p95 | 11.33 ms | 10.76 ms |
+| 首次建索引 | 0.726 s | 0.680 s |
+| 单文件变化同步 | 19.19 ms | 20.09 ms |
+| 1 万文件无变化同步 p95 | 208.63 ms | 156.98 ms |
+
+单次本机测量有运行噪声，仅用于排查明显性能退化；没有据此声称检索质量或模型推理速度提升。
+
+## 14. 发给宿主的 0.3.0 重新对接提示词
+
+以下提示词可以直接交给宿主项目的开发者或编码代理：
+
+```text
+请将本项目的 AxcWenSuo Python SDK 集成升级到 0.3.0，并完成真实接口回归。
+先阅读该版本 docs/USAGE.md 第 13 节与 examples/async_sdk.py；以实际安装包接口为准，
+不要编写旧版适配层、双版本判断、私有成员调用或异常后静默降级。
+
+1. 依赖与迁移
+   锁定 axc-wensuo==0.3.0（通过正式发布源或提供的 wheel 安装）。
+   SQLite 表结构无需迁移或删库；切段版本升为 3，首次同步会重切并复用向量缓存。
+   切换时停止旧版写入者，不让 0.2.1 与 0.3.0 同时写同一索引。预先同步成功后再开放业务请求。
+   检查新增源码/配置文本格式是否符合宿主收纳范围，必要时显式配置 include/exclude。
+
+2. 同步与错误
+   要求资料完整的业务查询使用 SearchOptions(strict=True)。
+   捕获 SyncError，保留 stage、issues（doc_id/reason/stage）和 may_have_changes；
+   不得把异常转换为空结果或成功，不得假定失败意味着没有提交任何修改。
+   普通模式分别处理 stale 和 sync_status.incomplete。拆开的 sync/status/search 不是一个原子操作。
+
+3. 线程与异步
+   KnowledgeBase 的创建、所有操作与 close 必须在同一线程；实例不跨线程共享、不重入。
+   需要实例复用时参考异步示例，由单工作线程串行处理，限制排队，停机先排空再关闭。
+   超时/取消只是停止等待，后台工作可能继续；不要立即关闭仍在工作的实例或任意杀线程。
+
+4. 请求和副作用
+   候选召回上限通过 SearchOptions(candidates=...) 按请求设置，不修改实例配置。
+   无写入搜索使用 SearchOptions(sync=False, record_gaps=False)，前提是索引已建好；
+   这不意味着构造、关闭和 SQLite WAL 管理物理零写入。
+   移除 entry='eval' 用法；entry 只允许 api/cli，record_gaps 是唯一的搜索缺口写入开关。
+   strict=True 与 sync=False 不允许组合。
+
+5. 排名、状态和出处
+   按 results 顺序或 rank 展示，禁止按 score 重排。无重排时 min_score 只能是 None，0 也报错；
+   重排时阈值针对概率 p，None 取配置/模型默认值，0 是显式零阈值。
+   空结果也保留 stale、score_kind、missing_identifiers、sync_status、diagnostics。
+   保留 doc_id、chunk_id、title_path、location、truncated、expanded、doc_sha256。
+   后续阅读可用 ReadOptions(expected_sha256=hit.doc_sha256) 检查版本；旧段失效可返回 None。
+
+6. 过滤
+   Filters(doc_ids=(...)) 精确匹配，tags 全部满足，tags_any 任一满足；空集合表示不限制。
+   missing_scope 默认 global，需在过滤集合内检查时设为 filtered。
+   scope/tags 不承担鉴权；自定义 metadata 查询尚不支持，不要绕过公开接口拼数据库查询。
+
+7. 验收
+   补宿主集成测试覆盖解析失败、锁冲突、空结果、rank/score 非单调、过滤、文档更新与删除、
+   取消后后台仍运行、关闭排空、关闭后拒绝调用、只查询时不写 gaps。
+   交付修改文件、测试命令与结果、迁移步骤及未解决问题。不要声称 SDK 提供了未实现的能力。
+```

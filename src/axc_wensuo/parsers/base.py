@@ -17,6 +17,10 @@ _CLOSING_RE = re.compile(r'(?:^|[ \t]+)#+$')
 class ParseError(Exception):
 	"""One file failed to parse. 单个文件解析失败。"""
 
+	def __init__(self, message: str, *, source_sha256: str = '') -> None:
+		super().__init__(message)
+		self.source_sha256 = source_sha256
+
 @dataclass
 class Table:
 	"""One table; first row is header. 一张表，第一行为表头。"""
@@ -62,6 +66,7 @@ class ParsedDocument:
 	scope_hint: str | None = None
 	format: str = ''
 	warnings: list[str] = field(default_factory=list)
+	source_sha256: str = ''
 
 	@property
 	def empty(self) -> bool:

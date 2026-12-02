@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from axc_wensuo.models import Location
 from axc_wensuo.parsers.base import Block, ParsedDocument, heading_title, render_table
 
-CHUNKER_VERSION = 2
+CHUNKER_VERSION = 3
 SENTENCE_CHARS = frozenset('。！？；.!?;')
 
 
