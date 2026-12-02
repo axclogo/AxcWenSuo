@@ -15,11 +15,11 @@ from axc_wensuo.store import Store
 def index_status(store: Store) -> SyncStatus:
 	state = store.get_meta('sync_state')
 	if state not in ('not_built', 'running_or_interrupted', 'complete'):
-		raise WenSuoRuntimeError('索引同步状态缺失或损坏；请删除索引目录后重新同步')
+		raise WenSuoRuntimeError('索引同步状态缺失或损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)')
 	try:
 		issues = [SyncIssue(**item) for item in json.loads(store.get_meta('sync_issues'))]
 	except (ValueError, TypeError) as exc:
-		raise WenSuoRuntimeError('索引同步问题记录损坏；请删除索引目录后重新同步') from exc
+		raise WenSuoRuntimeError('索引同步问题记录损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)') from exc
 	issues.extend(SyncIssue(row['doc_id'], row['reason'], 'parse') for row in store.list_failures())
 	return SyncStatus(state, state != 'complete' or bool(issues), issues)
 

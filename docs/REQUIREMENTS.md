@@ -614,7 +614,7 @@ tests/
   不分析语法，include/exclude 及配置文件排除规则不变。显式 include 匹配不支持格式时报告跳过原因。
 
 以上新增返回字段沿用 JSON schema 1，消费者应容忍新增字段。SQLite 索引协议为 4，初始化原子写入
-schema_version、sync_state、sync_issues；不支持旧索引，版本不符要求显式移走索引目录并从源文档重建。
+schema_version、sync_state、sync_issues；不支持旧索引，版本不符要求通过 KnowledgeBase.rebuild(root) 显式从源文档重建。
 同版本索引缺少同步状态或 JSON/缓存字段损坏直接报错，不补默认数据。默认收纳范围扩大，可用 include/exclude 限定。
 
 切段版本 3 修正位置合并：不同位置类型、跨工作表或缺少边界时使用 section。
@@ -629,3 +629,9 @@ SDK 补充约束：结构非法的 SearchRequest 在自动同步前报 ConfigErr
 模型输入不做猜测：向量输出必须且只能为 embedding，两个编码器的 tokenizer 必须包含 [CLS]/[SEP]。
 重排模型只允许一个输出（每样本一列或两列有限 logits），temperature 为正，校准参数有限，max_length 至少为 4。
 显式指定的配置路径缺失或不是文件时直接报 ConfigError，不使用默认配置。
+
+- **SDK-10** `KnowledgeBase.rebuild(root, *, config=None, wait=True, progress=None)` 是无需打开旧实例的全量重建入口，
+  始终要求完整同步并返回 SyncReport，否则抛结构化 SyncError。复用索引写锁（默认 60 秒，wait=False 不等待）
+  和现有同步流程；不读取或迁移旧索引业务数据。原地重置 SQLite 表结构，清除解析与向量缓存、失败记录、gaps。
+  不删除源文档、模型或其他文件，不删除/替换数据库及 WAL 文件。重置事务与后续同步分开，失败后不恢复旧索引，
+  完整性状态持久化；调用方先停止业务和旧实例，修复原因后可重试。SQLite 文件不可读或清理失败明确上抛。

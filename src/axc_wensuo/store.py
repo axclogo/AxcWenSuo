@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -21,7 +22,6 @@ DB_NAME = 'index.sqlite'
 LOCK_NAME = 'lock'
 
 SCHEMA_SQL = f"""
-BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -109,7 +109,6 @@ CREATE TABLE IF NOT EXISTS gaps (
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');
 INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_state', 'not_built');
 INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_issues', '[]');
-COMMIT;
 """
 
 
@@ -120,7 +119,7 @@ def _loads(value: str) -> Any:
 	try:
 		return json.loads(value)
 	except json.JSONDecodeError as exc:
-		raise WenSuoRuntimeError('索引 JSON 数据损坏；请删除索引目录后重新同步') from exc
+		raise WenSuoRuntimeError('索引 JSON 数据损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)') from exc
 
 @dataclass(frozen=True)
 class FailureRecord:
@@ -197,9 +196,32 @@ class Store:
 		if version is not None:
 			raise WenSuoRuntimeError(
 				f'索引版本 {version} 与当前程序要求的 {SCHEMA_VERSION} 不兼容；'
-				f'请删除索引目录 {self.index_dir} 后重新同步'
+				'请关闭旧实例后调用 KnowledgeBase.rebuild(root) 全量重建'
 			)
-		self._retry_locked(lambda: self.conn.executescript(SCHEMA_SQL))
+		self._retry_locked(lambda: self.conn.executescript(f'BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nCOMMIT;'))
+
+	@staticmethod
+	def rebuild(index_dir: Path) -> None:
+		"""Reset derived storage under the caller's index lock. 调用方持索引锁时重置派生存储。"""
+		connection = sqlite3.connect(str(index_dir / DB_NAME), timeout=30.0, isolation_level=None)
+		try:
+			objects = connection.execute(
+				"SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*'"
+			).fetchall()
+			drops = []
+			for kind, name in objects:
+				quoted = name.replace('"', '""')
+				drops.append(f'DROP {kind.upper()} "{quoted}";')
+			reset_sql = '\n'.join(drops)
+			connection.executescript(
+				f'BEGIN IMMEDIATE;\n{reset_sql}\n{SCHEMA_SQL}\n'
+				"UPDATE meta SET value = 'running_or_interrupted' WHERE key = 'sync_state';\nCOMMIT;"
+			)
+		finally:
+			connection.close()
+		cache = index_dir / 'parsed'
+		if cache.exists() or cache.is_symlink():
+			shutil.rmtree(cache)
 
 	def _schema_version(self) -> int | None:
 		exists = self.conn.execute(
@@ -209,7 +231,7 @@ class Store:
 			return None
 		row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
 		if row is None:
-			raise WenSuoRuntimeError('索引缺少 schema_version；请删除索引目录后重新同步')
+			raise WenSuoRuntimeError('索引缺少 schema_version；请关闭实例后调用 KnowledgeBase.rebuild(root)')
 		return int(row['value'])
 
 	@staticmethod
@@ -400,7 +422,7 @@ class Store:
 		try:
 			data['location'] = Location.from_dict(_loads(data['location']))
 		except (KeyError, TypeError, ValueError) as exc:
-			raise WenSuoRuntimeError('索引位置数据损坏；请删除索引目录后重新同步') from exc
+			raise WenSuoRuntimeError('索引位置数据损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)') from exc
 		return data
 
 	def docs_with_filters(self, where_sql: str, params: list[Any]) -> list[dict[str, Any]]:

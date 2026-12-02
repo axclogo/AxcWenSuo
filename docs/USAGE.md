@@ -287,7 +287,7 @@ ws eval eval/queries.jsonl --modes lexical,dense,fused --k 5 --format json
 | `向量模型未就绪` | 执行 `ws models download`，或配置 `models_dir`，或写 `dense: {enabled: false}` |
 | PDF、Office 文件出现在 `doctor` 的跳过列表 | 安装 `axc-wensuo[docs]` |
 | 某个文件出现在 `doctor` 的失败列表 | 看失败原因（编码、权限、CSV 格式）；修好文件后下次同步会自动重试 |
-| `索引版本不兼容` | 删除索引目录（默认 `<根目录>/.wensuo/`）后重新同步 |
+| `索引版本不兼容` | 关闭现有实例，调用 `KnowledgeBase.rebuild(root)` 全量重建 |
 | 结果带 `stale: true` | 另一个进程正在同步，本次用的是已有索引；稍后再查即可 |
 | 搜不到但确定有 | 看 `missing_identifiers` 和 `ws gaps`；加同义词，或用 `--expand-section` 看完整章节 |
 
@@ -328,7 +328,7 @@ with KnowledgeBase('/data/docs') as kb:
 严格搜索在同一把索引写锁内执行“同步 → 检查完整性 → 查询”，锁立即获取失败就抛错。
 `strict=True` 与 `sync=False` 组合报 `ConfigError`。显式 `sync(strict=True)` 默认最多等锁 60 秒，
 `wait=False` 则立即失败。`SyncError` 继承 `WenSuoRuntimeError`，可用 `to_dict()` 取得结构化错误；
-配置/参数错误仍是 `ConfigError`。阶段包括 `lock/scan/delete/model/parse/embedding/index/write/finalize/sync/completeness`。
+配置/参数错误仍是 `ConfigError`。阶段包括 `lock/rebuild/scan/delete/model/parse/embedding/index/write/finalize/sync/completeness`。
 结构非法的请求在同步前拒绝。解析失败汇总在 `completeness` 错误中，每个 issue 自带 `parse` 阶段；只获取锁失败时 `may_have_changes=False`，
 其他阶段保守标记为 True，它不代表已改动文件的精确清单。
 
@@ -361,6 +361,35 @@ with KnowledgeBase('/data/docs') as kb:
 整次同步不回滚此前已提交的文件，向量和解析缓存也可能先写入。同步开始写入未完成标记，收尾才标记完成；
 异常/进程中断后重新打开仍会看到未完成状态，下一次同步可继续修复。锁释放不代表同步成功。
 `sync=False` 只跳过同步，不证明源文件未变化；无已建索引时报错。
+
+全量重建使用类方法，旧索引不能打开时也可直接调用：
+
+```python
+from axc_wensuo import KnowledgeBase
+
+# Stop requests and close existing instances first. 先停止请求并关闭已有实例。
+report = KnowledgeBase.rebuild('/data/docs')
+assert report.complete
+
+with KnowledgeBase('/data/docs') as kb:
+	result = kb.search('部署', options=SearchOptions(sync=False, record_gaps=False))
+```
+
+`KnowledgeBase.rebuild(root, *, config=None, wait=True, progress=None)` 返回 `SyncReport`，
+始终要求完整同步，解析失败也抛 `SyncError`。`config` 可指定索引目录及线程数，`progress(done, total)`
+沿用同步回调；默认最多等锁 60 秒，`wait=False` 立即失败。它管理内部实例的创建、同步和关闭。
+参数错误为 ConfigError；宿主 progress 回调抛出的异常及取消信号保持原样上抛，重建锁与内部实例仍会收尾。
+
+重建持同一把索引写锁完成“重置数据库 → 清理解析缓存 → 完整同步”。清除全部索引、向量缓存、
+失败记录、同步状态和 gaps，重新解析全部源文件并生成向量；需要保留的 gaps 应提前通过公开 API 导出。
+源文档、配置、模型和索引目录中的其他文件不删除。index_dir 不能是源目录或其父目录，模型不能放在 parsed 内。
+
+这是显式维护操作，调用前停止业务请求并关闭已有实例，升级时必须停止所有旧版本进程。
+锁串行化遵守同一锁的写入者，不负责停止其他进程。数据库原地重建，不删除 SQLite/WAL/SHM 文件，
+已存在的 WAL 读快照可继续读旧数据，不会因替换文件产生分离的数据库连接。
+重置表结构在一个事务内提交，缓存清理及后续逐文件同步不与其组成整库事务；失败不会恢复旧索引。
+重置后持久化 running_or_interrupted，收尾仍有问题时 incomplete=True；修复原因后可再次 rebuild。
+SQLite 文件本身已无法读取、权限或存储故障会明确报 rebuild 阶段错误，不冒充恢复成功。
 
 ### 13.3 线程、取消与关闭
 
@@ -506,9 +535,9 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 1. 默认解析失败隔离、自动同步策略不变；需要强完整性的宿主主动启用 strict。
 2. JSON schema 仍为 1，新增返回字段为兼容扩展；严格限制字段集合的消费者需接受新增字段。
 3. SQLite 索引协议升为 4，同步状态是必需字段。不读取旧索引、不自动迁移；启动即提示版本不兼容。
-   升级前停止所有旧实例，保留源文档和配置；需要留存的 gaps 先通过旧版公开 API 导出。
-   显式删除旧 index_dir 或将它移到知识库扫描范围外，或配置全新的 index_dir，再以 0.3.0 执行 `sync(strict=True)` 重建。
-   不要删除源文档或模型目录，也不要手改 schema_version；重建会重新生成向量和解析缓存。
+   升级前停止所有旧实例；需要留存的 gaps 先通过旧版公开 API 导出。
+   调用 `KnowledgeBase.rebuild(root)`，传入相同配置定位索引目录；成功后再创建业务实例。
+   API 清空索引、缓存和 gaps 并重新生成；不需宿主删目录，不迁移旧数据，不手改 schema_version。
 4. 多个 file_types 改为符合语义的 OR，可能比旧版本返回更多结果。
 5. 新增 `.py/.js/.ts/.json/.yaml/.yml/.toml/.rst` 默认按纯文本收纳，保留行号，无语言语法分析；
    宿主可配置 include/exclude 控制范围。`wensuo.yaml`、`synonyms.yaml` 仍排除。
@@ -548,8 +577,10 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 1. 依赖与迁移
    锁定 axc-wensuo==0.3.0（通过正式发布源或提供的 wheel 安装）。
    SQLite 索引协议为 4；旧索引直接拒绝，没有自动迁移或兼容路径。
-   停止旧实例，先导出需要留存的 gaps；保留源文档和模型，将旧 index_dir 移到扫描范围外或配置新目录。
-   使用 0.3.0 执行 sync(strict=True) 重建成功后再开放业务；不得手改 schema_version 或混用旧新实例。
+   停止业务和所有旧实例，先导出需要留存的 gaps；调用 KnowledgeBase.rebuild(root) 全量重建。
+   有自定义索引目录时传同一 config。重建成功后再创建业务实例；不需手动删除目录。
+   重建清空索引、向量/解析缓存及 gaps，保留源文件和模型；失败可能已经清空或部分提交，按错误修复重试。
+   不得手改 schema_version 或混用旧新实例。
    修正非法 Markdown 文件头，不得依赖错误 YAML 退回正文；重建失败按 issues 修正后重试。
    检查新增源码/配置文本格式是否符合宿主收纳范围，必要时显式配置 include/exclude。
 

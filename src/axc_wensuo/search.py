@@ -185,7 +185,7 @@ class SearchEngine:
 	def _attach(self, candidates: dict[int, _Candidate]) -> list[_Candidate]:
 		data_map = self.store.chunks_by_pks(list(candidates))
 		if set(data_map) != set(candidates):
-			raise WenSuoRuntimeError('索引候选段缺失；请删除索引目录后重新同步')
+			raise WenSuoRuntimeError('索引候选段缺失；请关闭实例后调用 KnowledgeBase.rebuild(root)')
 		items = list(candidates.values())
 		for item in items:
 			item.data = data_map[item.chunk_pk]

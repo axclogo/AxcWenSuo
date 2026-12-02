@@ -8,6 +8,7 @@
 ## [0.3.0] - 2026-12-02
 
 ### Added
+- `KnowledgeBase.rebuild(root)` 全量重建 API：旧版本索引可直接处理，持锁清理派生存储并严格同步，无需宿主删目录。
 - SDK 严格同步/搜索：`sync(strict=True)`、`SearchOptions(strict=True)`、结构化 `SyncError`。
 - 持久化同步完成状态、`sync_status()`、结果完整性状态与同步报告问题详情；与 stale 分离。
 - 请求级 candidates、可选检索诊断、record_gaps 开关、按过滤范围检查缺失标识符。

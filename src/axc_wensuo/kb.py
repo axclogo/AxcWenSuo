@@ -171,6 +171,46 @@ class KnowledgeBase:
 		"""Open a named knowledge base. 按名字打开知识库。"""
 		return cls(resolve_root(None, name))
 
+	@classmethod
+	def rebuild(
+		cls, root: str | Path, *, config: Config | None = None, wait: bool = True,
+		progress: ProgressCallback | None = None,
+	) -> SyncReport:
+		"""Rebuild from sources, including incompatible indexes. 从源文件全量重建，也适用于不兼容索引。"""
+		if type(wait) is not bool:
+			raise ConfigError('wait 必须是 bool')
+		if progress is not None and not callable(progress):
+			raise ConfigError('progress 必须是可调用对象或 None')
+		root_path = Path(root).expanduser().resolve()
+		if not root_path.is_dir():
+			raise ConfigError(f'知识库根目录不存在：{root_path}')
+		settings = config if config is not None else load_config(root_path)
+		index_dir = settings.index_dir.resolve()
+		if index_dir == root_path or index_dir in root_path.parents:
+			raise ConfigError('重建要求 index_dir 是独立索引目录，不能是知识库根目录或其父目录')
+		cache = index_dir / 'parsed'
+		models = [model_dir_for(settings.dense, settings.models_dir), settings.rerank.model_dir]
+		if any(path is not None and (cache == path.resolve() or cache in path.resolve().parents) for path in models):
+			raise ConfigError('模型目录不能位于 parsed 缓存目录内；请调整模型路径后重建')
+		with sync_stage('rebuild'):
+			index_dir.mkdir(parents=True, exist_ok=True)
+		lock = IndexLock(index_dir)
+		if not lock.acquire(60.0 if wait else 0.0):
+			raise SyncError('lock', [SyncIssue(None, '索引写锁获取失败；请稍后重试', 'lock')], may_have_changes=False)
+		try:
+			with sync_stage('rebuild'):
+				Store.rebuild(index_dir)
+				with cls(root_path, config=settings) as kb:
+					return kb._rebuild_sync(progress)
+		finally:
+			lock.release()
+
+	@_runtime_errors
+	def _rebuild_sync(self, progress: ProgressCallback | None) -> SyncReport:
+		report = self._sync(self.config, progress)
+		require_complete(index_status(self.store))
+		return report
+
 	@property
 	def tokenizer(self) -> Tokenizer:
 		self._check_access()
