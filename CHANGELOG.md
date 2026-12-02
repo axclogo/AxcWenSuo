@@ -34,7 +34,7 @@
 - 重排配置缺少阈值时即使候选为空也明确报错。
 
 ### Changed
-- CI 使用支持 Node.js 24 的 checkout/setup-uv 维护版本。
+- CI 使用支持 Node.js 24 的 checkout/setup-uv 维护版本，macOS 使用显式 Intel 运行器。
 - 文档统一为通用使用指南、接口契约和开发规范；移除一次性对接材料与私有评测记录，示例使用中性技术内容。
 - 移除 entry=eval 的搜索兼容分支；record_gaps 统一控制缺口写入，entry 只接受 api/cli；基准脚本同步迁移。
 - 明确拒绝跨线程、重入、进行中关闭及关闭后操作；保留 SQLite 线程检查。
