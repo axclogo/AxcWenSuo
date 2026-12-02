@@ -270,3 +270,10 @@ def test_gaps_limit_must_be_positive(kb_factory, limit):
 	assert json.loads(result.stdout)['error']['code'] == 2
 
 
+
+
+def test_public_api_exports():
+	import axc_wensuo
+
+	assert {'Filters', 'KnowledgeBase', 'SearchOptions', 'ReadOptions', 'ListDocsOptions'} <= set(axc_wensuo.__all__)
+	assert axc_wensuo.Filters(tags=('a',)).normalized().tags == ('a',)

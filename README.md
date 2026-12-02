@@ -1,230 +1,120 @@
 # 文索 AxcWenSuo
 
 [![CI](https://github.com/axclogo/AxcWenSuo/actions/workflows/ci.yml/badge.svg)](https://github.com/axclogo/AxcWenSuo/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/axc-wensuo.svg)](https://pypi.org/project/axc-wensuo/)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](pyproject.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Offline, Chinese-first RAG engine with no server: any folder becomes a searchable knowledge base for humans and AI agents.**
-
-中文优先、不起服务、目录即知识库的本地 RAG 引擎。人和程序共用同一个内核：命令行、Python API。
-
-> 状态：`0.2.0`（Alpha）。核心检索、同步、引用、缺口清单、评测、CLI/API 已实现并有自动化测试；
-
-## 特性
-
-- **目录即知识库**：放入、修改、删除文件后，下一次查询前自动增量同步；删掉索引目录后自动重建，结果一致。
-- **中文关键词检索**：单字 + 相邻两字 + 标识符拆分的 BM25，中文与 `user_id` 这类英文标识符都能检索。
-- **结果可追溯**：每条结果带文件路径、章节路径、行号 / 页码 / 幻灯片号 / 工作表行号。
-- **分数可信**：可选重排分数经过温度/偏置校准，阈值有明确含义；未开启重排时分数只用于排序，不接受阈值。
-- **知道“查不到”**：结果里列出知识库中不存在的标识符，并把空结果、缺标识符的查询记入缺口清单。
-- **低资源、离线**：运行时只有 numpy / onnxruntime / tokenizers / PyYAML / filelock，不依赖 torch，不联网。
-- **两种入口一个内核**：命令行文本/JSON、Python API 的检索结果完全一致。
-
-## 安装
-
-需要 Python 3.11 ~ 3.13，推荐 [uv](https://docs.astral.sh/uv/)。
-
-从源码安装：
-
-在自己的项目里作为依赖安装：
+**把一个文件夹变成能搜的中文知识库：不起服务、不用建索引、每条结果都能追到原文第几行。**
 
 ```bash
-uv add axc-wensuo            # 核心：Markdown / TXT / CSV
-uv add "axc-wensuo[docs]"    # 另加 PDF / Office / HTML 解析
-uv run ws models download    # 下载默认向量模型（约 95 MB）
+uv add axc-wensuo
 ```
-
-从源码开发：
-
-```bash
-git clone https://github.com/axclogo/AxcWenSuo.git
-cd AxcWenSuo
-uv sync
-uv run ws --version
-```
-
-需要解析 PDF / Word / Excel / PPT / HTML 时安装 `docs` 扩展（会带入 torch，体积较大）：
-
-```bash
-uv sync --extra docs
-```
-
-> `docs` 扩展使用 Docling。首次解析 PDF 时 Docling 会下载版面/表格模型（需要网络），之后离线可用；
-> 也可以按 Docling 文档预置 `DOCLING_ARTIFACTS_PATH`。未安装 Docling 时相关测试自动跳过；CI 另有一个安装 docs 扩展的任务。
-
-
-## 快速开始
-
-```bash
-# 1. 指定知识库根目录（也可在 ~/.config/wensuo/config.yaml 里登记 --kb 名字）
-cd ~/Documents/notes
-
-# 2. 看诊断：文档数、段数、专题、跳过/解析失败的文件
-ws doctor
-
-# 3. 检索
-ws search "用户表的 user_id 字段"
-ws search "部署 环境变量" --top-k 10 --scope 运维 --format json
-
-# 4. 读原文 / 看单段
-ws read "数据字典/用户.md" --section "用户表 > 字段说明"
-ws show 3f2a9c0d1e4b5a67
-
-# 5. 缺口清单：用户和 agent 都查不到的内容
-ws gaps
-```
-
-`ws` 不带 `--root` / `--kb` 时使用全局配置的 `default`，没有则使用当前目录。
-
-> 向量检索默认开启。若还没有准备模型，先在 `wensuo.yaml` 写入 `dense: {enabled: false}`，
-> 否则带自动同步的命令会报“向量模型未就绪”。模型准备见下文[准备模型](#准备模型)。
-
-### Python API
 
 ```python
-from axc_wensuo import Filters, KnowledgeBase, SearchOptions
+from axc_wensuo import KnowledgeBase
 
-with KnowledgeBase('/path/to/docs') as kb:
-	report = kb.sync()  # SyncReport
-	result = kb.search('用户表的 user_id 字段', top_k=5, scope=['数据字典'])
-	advanced = kb.search(
-		'用户表',
-		options=SearchOptions(filters=Filters(tags=['数据库'], file_types=['md']), max_chars=400),
-	)
-	doc = kb.read('数据字典/用户.md', section='用户表 > 字段说明')
-	chunk = kb.show('3f2a9c0d1e4b5a67')
-	docs = kb.list_docs(scope=['数据字典'])
-	print(result.to_dict())  # 与 CLI --format json 完全相同
+with KnowledgeBase('~/Documents/知识库') as kb:
+	for hit in kb.search('报销要走哪些审批', top_k=3).results:
+		print(hit.doc_id, ' > '.join(hit.title_path), hit.location.to_dict())
 ```
 
-## 配置
+---
 
-知识库配置是可选的 `<root>/wensuo.yaml`（全部字段可省略）：
+## 为什么做它
 
-```yaml
-name: notes                    # 显示名，默认根目录名
-index_dir: null                # 索引目录，默认 <root>/.wensuo/
-models_dir: null               # 默认 ~/.cache/wensuo/models/
-threads: null                  # 默认 max(1, CPU 核数 // 2)
-include: []                    # glob，相对根目录；**/ 可匹配零层或多层目录
-exclude: []
-max_file_mb: 50
-scopes: {数据字典: 表结构与字段说明}
-scope_rules: [{glob: "**/*报销*", scope: 财务}]
-chunk: {max_chars: 1200, min_chars: 80}
-lexical: {tokenizer: cjk_bigram, title_weight: 2, k1: 1.2, b: 0.5}
-dense: {enabled: true, model: bge-small-zh-v1.5}
-fusion: {w_lexical: 1.0, w_dense: 0.25, candidates: 50, max_per_doc: 3}
-rerank: {model_dir: null, top_k: 30, min_score: null}
-```
+技术文档、数据字典、操作手册、规章制度散落在 Markdown、PDF、Word、Excel 里，想"搜一下"却很难：
 
-全局配置 `~/.config/wensuo/config.yaml`（Windows 为 `%APPDATA%\wensuo\config.yaml`）：
+- **搭平台太重**：RAGFlow、Dify、QAnything 这类平台要先部署 Elasticsearch、向量库、数据库，一台笔记本、一个离线环境、一个放在 git 里的文档目录都用不上。
+- **中文搜不准**：多数轻量工具的全文检索按英文设计，中文要么不切词、要么只能整句精确匹配；`user_id` 这类代码标识符混在中文里更容易漏。
+- **改了文档要记得重建**：很多工具要手动 `index`、`embed`，忘一次就搜到旧内容。
+- **结果没出处**：给大模型的片段说不清来自哪个文件哪一节，人没法核对，模型容易编。
+- **查不到时不吭声**：知识库里根本没有的东西，照样返回几条不相关的结果。
 
-```yaml
-default: notes
-kbs:
-  notes: ~/Documents/notes
-  manuals: /data/manuals
-```
+## 它解决什么
 
-同义词写在 `<root>/synonyms.yaml`，例如 `- [登录, 登陆, sign in]`；改完不需要重建索引。
+| 痛点 | 文索的做法 |
+| --- | --- |
+| 部署重 | 一个 Python 包，跑在你的进程里。没有服务、没有数据库进程，索引是目录下的一个 SQLite 文件 |
+| 中文不准 | 中文按单字 + 相邻两字切分，英文标识符整串和拆分都入索引；再叠加中文向量模型补同义表达 |
+| 忘了重建 | 文件放进去、改了、删了，下一次搜索前自动增量同步，只重算变化的文件 |
+| 没有出处 | 每条结果带文件路径、章节路径和位置：行号、页码、幻灯片号或工作表行号 |
+| 查不到不吭声 | 查询里的标识符在库里不存在时直接告诉你；查不到的问题记入缺口清单，提醒补文档 |
 
-完整字段、约束与行为以 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) 为准。
+还有几点：
 
-### 专题（scope）
+- **离线**：模型下载一次后全程不联网，运行时不需要 torch 和 GPU。
+- **轻**：装好后核心包和依赖约 135 MB，加默认向量模型 95 MB。
+- **确定**：同一份文档、同一配置，结果顺序每次完全一样；删掉索引重建，结果逐条一致。
+- **人和程序共用**：命令行文本给人看，`--format json` 给程序和 agent 用，和 Python API 的输出完全相同。
 
-每篇文档恰好属于一个专题，按顺序取第一个命中的规则：
+## 用在哪
 
-1. Markdown 文件头 YAML 的 `scope`；
-2. `wensuo.yaml` 的 `scope_rules`（按顺序第一个匹配的 glob）；
-3. 文件所在的第一级子目录名；
-4. 根目录文件为 `_root`。
+**自己做一个"上传文档 → 搜索"的应用**：页面把文件存进一个目录，后台调 `kb.search()`。增量更新、切段、向量化、排序、出处都由文索负责，你只写上传和展示。
 
-## 准备模型
+**给 AI agent 一个本地知识库**：文档放到固定目录，agent 执行 `ws --root <目录> search "问题" --format json` 拿到带出处的片段，需要全文时再 `ws read`。
 
-向量检索默认开启，需要 `bge-small-zh-v1.5` 的 ONNX 导出（约 95 MB，512 维，CLS + L2 归一化）。
+**个人笔记 / 团队文档**：`ws search "部署 环境变量"` 直接在终端里查，结果显示文件和行号。
 
-执行 `ws models download` 从本仓库 GitHub Release [`models-v1`](https://github.com/axclogo/AxcWenSuo/releases/tag/models-v1)
-下载到 `~/.cache/wensuo/models/`（或 `models_dir`），下载后校验 SHA-256，不一致报错。
-查询时发现缺模型只报错提示执行该命令，不会自动联网。网络受限时有两种替代方式：
-1. 自己导出（torch 等只临时安装，不进入项目依赖），结果与 Release 逐字节相同：
-   ```bash
-   uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime \
-       --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5
-   ```
-   然后在 `wensuo.yaml` 中设置 `models_dir` 指向 `dist/models`（目录结构为
-   `<models_dir>/bge-small-zh-v1.5/{model.onnx,tokenizer.json}`）。
-2. 暂时关闭向量，只用关键词检索：
-   ```yaml
-   dense: {enabled: false}
-   ```
-重排是可选项，默认关闭。开启时把 `rerank.model_dir` 指向一个包含 `model.onnx`、`tokenizer.json`、
-`model_meta.json` 的目录（规格见需求文档第 7.4 节）。
+## 实测效果
 
-## 命令行
+在一个约 3,000 段的真实中文技术文档库上（默认配置，单线程）：
+
+| 指标 | 结果 |
+| --- | --- |
+| agent 真实查询 32 条，前 k 条有相关 | 96.9%（唯一没命中的那条，库里本来就没有答案） |
+| agent 真实查询，第一条就相关 | 87.5% |
+| 人工提问 45 条，前 5 条有相关 / 第一条相关 | 97.8% / 86.7% |
+| 生成问题 490 条，前 5 条有相关 / 第一条相关 | 98.6% / 92.2% |
+| 单次查询延迟（进程内 p95） | 18 ms |
+| 命令行冷启动（含加载模型） | 0.3 ~ 0.5 s |
+| 1 万个文件无变化时的同步 | 147 ms |
+| 首次建索引 | 约 3,000 段 110 秒 |
+
+我们还对比过更大的向量模型（最大到 0.6B 参数、614 MB）、静态蒸馏向量、重排模型和各种融合参数：在这些数据上，第一条命中最多只多几条查询，体积和建索引时间却成倍增加。默认配置是在"单机、单核、轻量"前提下实测选出的。完整对比见 [需求文档第 11.2 节](docs/REQUIREMENTS.md#112-检索质量验收维护者本地执行)。
+
+## 和其他方案比
+
+| 方案 | 适合 | 和文索的区别 |
+| --- | --- | --- |
+| RAGFlow、Dify、QAnything、MaxKB | 团队级知识库平台 | 要部署多个服务；文索是一个库 |
+| haiku.rag | 引用强、带问答 | 全文检索没有中文选项，目录同步要起常驻服务 |
+| txtai | 通用嵌入式检索引擎 | 没有目录同步、文档解析、引用和命令行，默认模型是英文 |
+| qmd | agent 用的本地搜索 | 中文只能精确短语匹配，改文档要手动更新，模型对单核电脑偏重 |
+
+文索只做"增量更新 + 搜索"这一件事，不带问答、页面和权限，这些交给使用它的程序。
+
+## 工作原理
 
 ```text
-ws [--root PATH | --kb NAME] <命令> [选项]
-
-ws search QUERY [--top-k 5] [--scope S]... [--path-prefix P] [--tag T]...
-                [--file-type EXT]... [--modified-after YYYY-MM-DD] [--min-score F]
-                [--max-chars 800] [--format text|json] [--no-sync] [--threads N]
-ws read DOC_ID [--section "标题 > 子标题"] [--offset 0] [--max-chars 20000]
-               [--format text|json] [--no-sync]
-ws show CHUNK_ID [--format text|json]
-ws docs [--scope S]... [--path-prefix P] [--format text|json] [--no-sync]
-ws scopes [--format text|json]
-ws sync [--threads N] [--format text|json]
-ws doctor [--format text|json]
-ws gaps [--limit 50] [--format text|json] [--clear]
-ws eval QUERIES.jsonl [--modes lexical,dense,fused,rerank] [--k 5] [--format text|json]
-ws models download [--force]
-ws --version
+文档目录 ──扫描──▶ 有变化的文件 ──解析──▶ 按标题切段 ──▶ 关键词倒排 + 向量（SQLite）
+                                                                │
+查询 ──▶ 关键词召回 ┐                                            │
+     └─▶ 向量召回  ┴─▶ 融合排序 ──▶ 标识符精确命中优先 ──▶ 每文档限段 ──▶ 带出处的结果
 ```
 
-退出码：`0` 成功；`1` `search` 无结果 / `read`、`show` 找不到对象；`2` 参数或配置错误；
-`3` 运行错误（缺模型、缺扩展、索引损坏、锁超时等）。`--format json` 时错误也会以
-`{"schema_version": 1, "error": {"code": 2, "message": "…"}}` 写到标准输出。
+- **同步**：先比文件大小和修改时间，变了再比内容哈希，只有内容真的变了才重新解析和计算向量。
+- **切段**：按标题层级切，标题链作为章节路径；表格单独成段并在每段重复表头；过短的碎片并入相邻章节，避免它们挤占结果。
+- **关键词**：BM25，中文单字加相邻两字，英文标识符整串加拆分；疑问词（"怎么""哪些"）不参与关键词匹配。
+- **向量**：`bge-small-zh-v1.5` 的 ONNX 版本，512 维，float16 存储，暴力点积。
+- **融合**：加权倒数名次融合，关键词第一名额外加分，保护精确命中；查询含 `user_id` 这类标识符时，字面命中的段排在前面。
+- **可选重排**：配置你自己的 ONNX 交叉编码器后，输出校准概率，可以用阈值把不相关的结果直接过滤掉。
 
-## 评测
+## 不做什么
 
-评测集是 JSONL，每行一个对象：
+问答和对话界面、网页、多用户和权限、常驻服务和文件监听、扫描件 OCR、`.doc/.xls/.ppt` 旧格式、近似向量索引（规模上限约 10 万段）。
 
-```json
-{"id": "q1", "query": "……", "relevant": [{"doc_id": "a/b.md", "title_path": ["标题"]}], "k": 5}
-{"id": "q2", "query": "……", "no_answer": true}
-```
+## 文档
 
-```bash
-ws eval eval/queries.jsonl --modes lexical,fused --k 5
-```
-
-输出 `hit_at_k`、`top1`、`mrr_at_k`、`answerable_return_rate`、`false_return_rate`。
-
-## 开发
-
-```bash
-uv sync --dev
-uv run ruff check .
-uv run pytest
-```
-
-- 代码风格：Tab 缩进、单引号、行宽 120、方法/类之间 1 个空行（`ruff check` 见 [pyproject.toml](pyproject.toml)）。
-- 公开测试语料在 [tests/fixtures/corpus](tests/fixtures/corpus)，由 [tools/make_fixtures.py](tools/make_fixtures.py) 生成。
-- 非功能基准：[tools/bench.py](tools/bench.py)。
-- 模型导出：[tools/export_embedder.py](tools/export_embedder.py)。
-- 实现说明（索引结构、同步流程、检索流水线）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-- 贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，开发红线见 [docs/CODE_POLICY.md](docs/CODE_POLICY.md)。
-
-## 已知限制
-
-- Alpha 阶段：解析器对 Docling 的支持依赖可选 `docs` 扩展；首次使用需要下载 Docling 模型，CI 默认不安装 Docling。
-- 不做扫描件 OCR、旧版 `.doc/.xls/.ppt`、多用户、常驻服务、文件监听。
-- 默认向量模型需要手动准备（见上文），在模型就绪前请关闭 `dense` 或只使用 `docs` 以外的关键词检索。
-- 规模上限约 10 万段；相似度为暴力点积，不使用近似向量索引。
-- 索引结构随版本变化；遇到“索引版本不兼容”时删除索引目录（默认 `<root>/.wensuo/`）后重新同步即可。
+| 文档 | 内容 |
+| --- | --- |
+| [使用指南](docs/USAGE.md) | 安装、模型、命令行、Python API、配置、过滤、评测、接入示例、常见问题 |
+| [实现说明](docs/ARCHITECTURE.md) | 模块划分、索引结构、同步流程、检索流水线、不变量 |
+| [需求文档](docs/REQUIREMENTS.md) | 全部行为的唯一依据，含验收标准和调参记录 |
+| [开发红线](docs/CODE_POLICY.md) | 代码质量、失败策略、模块边界 |
+| [贡献指南](CONTRIBUTING.md) | 开发环境、测试、发布流程 |
+| [变更日志](CHANGELOG.md) | 版本记录 |
 
 ## 许可证
 
-[Apache-2.0](LICENSE)。依赖许可：Docling（MIT）、bge-small-zh-v1.5（MIT）、onnxruntime（MIT）、
-tokenizers（Apache-2.0）、filelock（Unlicense）、PyYAML（MIT）。
+[Apache-2.0](LICENSE)。默认向量模型 bge-small-zh-v1.5 为 MIT 许可（BAAI）。
