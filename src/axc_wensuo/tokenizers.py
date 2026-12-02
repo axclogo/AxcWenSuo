@@ -121,7 +121,12 @@ def get_tokenizer(name: str) -> Tokenizer:
 	return Tokenizer(name=name)
 
 # Interrogatives carry no topic and match hub lines like "怎么看". 疑问词不表达主题，只会匹配“怎么看”这类索引行。
-QUESTION_WORDS = ('为什么', '怎么', '怎样', '如何', '什么', '哪些', '哪个', '是否', '多少')
+_QUESTION_WORDS = (
+	'为什么', '怎么', '怎样', '如何', '什么', '哪些', '哪个', '是否', '多少',
+	'是啥', '啥意思', '什么意思', '有没有', '在哪', '是不是',
+)
+# Longest first so 什么意思 is removed before 什么. 从长到短替换，“什么意思”先于“什么”。
+QUESTION_WORDS = tuple(sorted(_QUESTION_WORDS, key=len, reverse=True))
 
 
 def strip_question_words(query: str) -> str:

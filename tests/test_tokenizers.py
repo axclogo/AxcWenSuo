@@ -100,3 +100,13 @@ def test_question_words_are_blanked_before_tokenizing():
 	assert tokenize_cjk_bigram(strip_question_words('权限怎么排查')) == ['权', '限', '权限', '排', '查', '排查']
 	assert strip_question_words('为什么失败') == ' 失败'
 	assert strip_question_words('部署步骤') == '部署步骤'
+
+
+def test_colloquial_question_words_longest_first():
+	from axc_wensuo.tokenizers import QUESTION_WORDS, strip_question_words
+
+	assert strip_question_words('status 什么意思') == 'status  '
+	assert strip_question_words('有没有退款字段') == ' 退款字段'
+	assert strip_question_words('配置在哪') == '配置 '
+	assert strip_question_words('这个字段是啥') == '这个字段 '
+	assert [len(word) for word in QUESTION_WORDS] == sorted((len(word) for word in QUESTION_WORDS), reverse=True)
