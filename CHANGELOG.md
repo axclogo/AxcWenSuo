@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
 ### Changed
 - 查询疑问词表补上口语问法（是啥、啥意思、什么意思、有没有、在哪、是不是），按从长到短替换（FR-504）。
 
@@ -80,6 +82,7 @@
   `tools/export_embedder.py` 本地导出，或临时关闭 `dense`。
 - Docling 解析路径未进入默认 CI（依赖体积大），维护者需在本地安装 `docs` 扩展后运行 `tests/test_docling.py`。
 
-[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/axclogo/AxcWenSuo/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.2.1
 [0.2.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.2.0
 [0.1.0]: https://github.com/axclogo/AxcWenSuo/releases/tag/v0.1.0
