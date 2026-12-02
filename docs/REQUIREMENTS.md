@@ -150,7 +150,7 @@
 
 ### 5.4 文档元信息
 
-- **FR-131** Markdown 文件头 YAML 中的 `title`、`tags`（字符串或字符串列表）、`aliases`、`scope` 进入索引；其他字段忽略。文件头 YAML 解析失败时，把它当正文处理并记录警告。
+- **FR-131** Markdown 文件头 YAML 中的 `title`、`tags`（字符串或字符串列表）、`aliases`、`scope` 进入索引；其他字段忽略。文件头 YAML 未闭合、解析失败或已定义字段类型非法时抛 ParseError，不按正文处理；title/scope 必须为非空字符串，tags/aliases 为非空字符串或字符串列表。
 - **FR-132** 文档标题：文件头 `title` > 第一个一级标题 > 文件名（去扩展名）。
 - **FR-133** `title` 和 `aliases` 参与关键词索引（第 7.1 节）。
 
@@ -163,7 +163,7 @@
 - **FR-201** `search`、`read`、`list_docs` 默认先同步再执行；`--no-sync`（命令行）或 `sync=False`（API）跳过同步。`ws sync` 只做同步。
 - **FR-202** 判断变化：先比较文件大小和修改时间（纳秒）；有差异再算内容 SHA-256；哈希没变只更新时间戳，变了才重新解析、切段、计算向量。此规则同样适用于解析失败的文件（FR-206）。
 - **FR-203** 删除的文件，同步时把它的段、向量、解析缓存一并删除。删除或被 `include`/`exclude` 排除的文件，它的解析失败记录也一并删除，不再出现在 `ws doctor` 中。文件修改后，旧内容的 Docling 解析缓存在没有其他文档使用时删除。
-- **FR-204** 以下任一项变化时，全部文档重新切段：切段配置、分词配置（含 `title_weight`）、`scope_rules`、本程序的切段版本号（代码常量，当前为 3）。向量模型身份（模型名 + 文件 SHA-256）变化时，全部向量重算。
+- **FR-204** 以下任一项变化时，全部文档重新切段：切段配置、分词配置（含 `title_weight`）、`scope_rules`、本程序的切段版本号（代码常量，当前为 3）。单篇文档的解析器版本变化时重新解析并切段。向量模型身份（模型名 + 文件 SHA-256）变化时，全部向量重算。
 - **FR-205** 向量按"段索引文本的 SHA-256 + 向量模型身份"缓存，文本没变的段不重算。
 - **FR-206** 解析失败的文件记录失败原因、文件大小、修改时间、文件哈希和解析器版本（Docling 版本加本程序适配层版本，或本程序解析器版本常量）。下次同步时，解析器版本不变且大小和修改时间都不变，直接沿用失败记录，不读文件、不算哈希；大小或修改时间变了再算哈希，哈希也没变则只更新记录里的大小和修改时间，仍不重试。以下都算解析失败：解码失败、CSV/TSV 格式错误（含单元格超过 Python `csv` 模块的字段长度上限）、文件读不了（例如没有读权限）。读不了的文件记不到哈希，每次同步都重试。缺少 `docs` 扩展而跳过的文件，在安装扩展后的下一次同步中解析。内容为空（或解析结果为空）的文件记为"解析结果为空"，不产生段。
 - **FR-207** 并发：写入（同步）用索引目录下的文件锁 `lock` 串行化；每个文件的增删改在一个 SQLite 事务内完成，读者只看到已提交的数据。
@@ -357,7 +357,7 @@ ws --version
 }
 ```
 
-- `location` 只覆盖段内容在原文中的连续区间，重复插入的表头行不计入。`location.kind` 取值：`lines`（Markdown、TXT、CSV/TSV：`start`、`end` 为 1 起始的行号，含标题行，闭区间）、`page`（PDF：`start`、`end` 页码）、`slide`（PPTX：`start`、`end`）、`sheet`（XLSX：`sheet`、`row_start`、`row_end`，表头固定为第 1 行，`row_start` 是该段第一条数据行的行号）、`section`（DOCX、HTML：无数字位置，只有章节路径）。
+- `location` 只覆盖段内容在原文中的连续区间，重复插入的表头行不计入。`location.kind` 取值：`lines`（Markdown、TXT、CSV/TSV：`start`、`end` 为 1 起始的行号，含标题行，闭区间）、`page`（PDF：`start`、`end` 页码）、`slide`（PPTX：`start`、`end`）、`sheet`（XLSX：`sheet`、`row_start`、`row_end`，由 Docling 的真实来源坐标定位，`row_start` 是该段第一条数据行的行号；无可靠坐标则使用 section）、`section`（DOCX、HTML：无数字位置，只有章节路径）。
 - `sources` 中某路未召回该段时，该键不出现；开启重排时增加 `"rerank": p`。
 - `read` 输出：`schema_version`、`doc_id`、`doc_title`、`scope`、`tags`、`text`、`offset`、`next_offset`（没有更多内容时为 `null`）。
 - `show` 输出：`schema_version` 加单段的全部字段：`results` 元素中除 `rank` 以外的字段（没有查询，`score` 为 `null`、`sources` 为 `{}`，`truncated` 与 `expanded` 为 `false`，不截断），另加 `ordinal`。
@@ -557,7 +557,7 @@ tools/export_embedder.py
 tests/
 ```
 
-- **FR-1201** 存储：索引目录下一个 SQLite 文件 `index.sqlite`（WAL 模式），存文档、段、倒排表、向量（float16 BLOB）、同步状态、解析失败记录、缺口清单；Docling 解析缓存存在 `parsed/` 子目录。整个索引目录可拷贝到另一台机器直接使用（同路径结构下）。
+- **FR-1201** 存储（当前索引协议版本 4，不提供旧版迁移）：索引目录下一个 SQLite 文件 `index.sqlite`（WAL 模式），存文档、段、倒排表、向量（float16 BLOB）、同步状态、解析失败记录、缺口清单；Docling 解析缓存存在 `parsed/` 子目录。整个索引目录可拷贝到另一台机器直接使用（同路径结构下）。
 - **FR-1202** 代码风格：Tab 缩进，行宽 120，ruff 检查通过；测试用 pytest；包管理用 uv。
 
 ---
@@ -613,13 +613,19 @@ tests/
 - **SDK-09** 新增 `.py/.js/.ts/.json/.yaml/.yml/.toml/.rst`，按 TXT 解析并保留行号；
   不分析语法，include/exclude 及配置文件排除规则不变。显式 include 匹配不支持格式时报告跳过原因。
 
-以上新增返回字段为 JSON schema 1 的兼容扩展，消费者应容忍新增字段；持久化表结构不变。
-已有索引缺少 SDK 同步标记时完整性为未知，首次同步建立标记。默认收纳范围扩大，宿主可用 include/exclude 限定。
+以上新增返回字段沿用 JSON schema 1，消费者应容忍新增字段。SQLite 索引协议为 4，初始化原子写入
+schema_version、sync_state、sync_issues；不支持旧索引，版本不符要求显式移走索引目录并从源文档重建。
+同版本索引缺少同步状态或 JSON/缓存字段损坏直接报错，不补默认数据。默认收纳范围扩大，可用 include/exclude 限定。
 
-切段版本 3 修正位置合并：不同位置类型、跨工作表或缺少边界时使用 section。升级后首次同步自动重新切段，
-内容未变的段 ID 仍稳定，向量按已有缓存复用；SQLite 表结构不变。
+切段版本 3 修正位置合并：不同位置类型、跨工作表或缺少边界时使用 section。
+Markdown 解析器版本为 2，Docling 适配层为 3；XLSX 行号来源于真实坐标，不假定表头位于首行。
+Docling 转换器由 KnowledgeBase 持有并在 close 时释放，不跨实例/线程共享。
 
 SDK 补充约束：结构非法的 SearchRequest 在自动同步前报 ConfigError；解析失败缓存的 SHA-256 必须对应
 实际尝试解析的源字节，不得在失败后重新读取变更后的内容作为失败身份。同步计算的模型内容身份与已加载
 编码器身份不一致时失效该实例；编码过程中身份变化明确报错。删除阶段错误包含目标 doc_id。
 已知 ONNX 原生异常按具体类型转换为 WenSuoRuntimeError，保留异常链，不捕获所有 Exception。
+
+模型输入不做猜测：向量输出必须且只能为 embedding，两个编码器的 tokenizer 必须包含 [CLS]/[SEP]。
+重排模型只允许一个输出（每样本一列或两列有限 logits），temperature 为正，校准参数有限，max_length 至少为 4。
+显式指定的配置路径缺失或不是文件时直接报 ConfigError，不使用默认配置。

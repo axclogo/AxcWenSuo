@@ -28,7 +28,7 @@ class EvalQuery:
 	def answerable(self) -> bool:
 		return bool(self.relevant) and not self.no_answer
 
-def load_queries(path: str | Path, *, default_k: int) -> list[EvalQuery]:
+def load_queries(path: str | Path) -> list[EvalQuery]:
 	"""Load a JSONL evaluation set. 读取 JSONL 评测集。"""
 	file_path = Path(path)
 	try:
@@ -55,8 +55,10 @@ def _parse_query(line: str, file_path: Path, line_number: int) -> EvalQuery:
 	query = raw.get('query')
 	if not isinstance(query, str) or not query:
 		raise ConfigError(f'{where} 缺少非空 query')
-	relevant = _parse_relevant(raw.get('relevant') or [], where)
-	no_answer = bool(raw.get('no_answer', False))
+	relevant = _parse_relevant(raw.get('relevant', []), where)
+	no_answer = raw.get('no_answer', False)
+	if type(no_answer) is not bool:
+		raise ConfigError(f'{where} 的 no_answer 必须是 bool')
 	if not relevant and not no_answer:
 		raise ConfigError(f'{where} 必须提供 relevant 或 no_answer')
 	k_value = raw.get('k')

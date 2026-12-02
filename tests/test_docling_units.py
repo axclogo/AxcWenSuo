@@ -2,30 +2,28 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import pytest
 
 from axc_wensuo.chunker import chunk_document
 from axc_wensuo.parsers.docling import _build
 
-
-def _label(value: str):
-	return SimpleNamespace(value=value)
+doc = pytest.importorskip('docling_core.types.doc')
 
 def _prov(*pages: int):
-	return [SimpleNamespace(page_no=page) for page in pages]
+	return [doc.ProvenanceItem(page_no=page, charspan=(0, 0),
+		bbox=doc.BoundingBox(l=0, t=0, r=2, b=3, coord_origin='TOPLEFT')) for page in pages]
 
 def _text(value: str, label: str = 'text', pages=(1,)):
-	return SimpleNamespace(text=value, label=_label(label), prov=_prov(*pages))
+	return doc.TextItem(self_ref='#/texts/0', orig=value, text=value, label=label, prov=_prov(*pages))
 
 def _heading(value: str, pages=(1,)):
-	return _text(value, 'section_header', pages)
-
-def _cell(value: str):
-	return SimpleNamespace(text=value)
+	return doc.SectionHeaderItem(self_ref='#/texts/0', orig=value, text=value, level=1, prov=_prov(*pages))
 
 def _table(rows: list[list[str]], pages=(2,)):
-	grid = [[_cell(value) for value in row] for row in rows]
-	return SimpleNamespace(label=_label('table'), prov=_prov(*pages), data=SimpleNamespace(grid=grid))
+	cells = [doc.TableCell(text=value, start_row_offset_idx=r, end_row_offset_idx=r + 1,
+		start_col_offset_idx=c, end_col_offset_idx=c + 1) for r, row in enumerate(rows) for c, value in enumerate(row)]
+	data = doc.TableData(num_rows=len(rows), num_cols=len(rows[0]), table_cells=cells)
+	return doc.TableItem(self_ref='#/tables/0', prov=_prov(*pages), data=data)
 
 class _FakeDocument:
 	def __init__(self, items):
@@ -51,7 +49,7 @@ def test_pdf_page_locations():
 	assert any(chunk.location.kind == 'page' for chunk in chunks)
 
 def test_xlsx_sheet_and_rows():
-	sheet_group = SimpleNamespace(label=_label('sheet'), name='成本')
+	sheet_group = doc.GroupItem(self_ref='#/groups/0', label='sheet', name='成本')
 	document = _FakeDocument(
 		[
 			(sheet_group, 0),
@@ -90,3 +88,10 @@ def test_pptx_slide_and_docx_section():
 	assert parsed.blocks[0].location.kind == 'section'
 	chunks = chunk_document(parsed, scope='_root', doc_title=parsed.doc_title)
 	assert chunks[0].location.kind == 'section'
+
+def test_missing_sheet_provenance_has_no_invented_rows():
+	table = _table([['项目', '值'], ['鲸鱼', '一']])
+	table.prov = []
+	group = doc.GroupItem(self_ref='#/groups/0', label='sheet', name='成本')
+	parsed = _build('a.xlsx', '.xlsx', _FakeDocument([(group, 0), (table, 1)]))
+	assert parsed.blocks[0].location.to_dict() == {'kind': 'section'}

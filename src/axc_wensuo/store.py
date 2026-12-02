@@ -16,11 +16,12 @@ import filelock
 from axc_wensuo.errors import SyncError, WenSuoRuntimeError
 from axc_wensuo.models import Location, SyncIssue
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_NAME = 'index.sqlite'
 LOCK_NAME = 'lock'
 
-SCHEMA_SQL = """
+SCHEMA_SQL = f"""
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -105,16 +106,21 @@ CREATE TABLE IF NOT EXISTS gaps (
 	missing_identifiers TEXT NOT NULL,
 	PRIMARY KEY (query, filters, entry)
 ) WITHOUT ROWID;
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_state', 'not_built');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_issues', '[]');
+COMMIT;
 """
 
 
 def _dumps(value: Any) -> str:
 	return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
-def _loads(value: str | None, default: Any = None) -> Any:
-	if not value:
-		return default
-	return json.loads(value)
+def _loads(value: str) -> Any:
+	try:
+		return json.loads(value)
+	except json.JSONDecodeError as exc:
+		raise WenSuoRuntimeError('索引 JSON 数据损坏；请删除索引目录后重新同步') from exc
 
 @dataclass(frozen=True)
 class FailureRecord:
@@ -188,17 +194,12 @@ class Store:
 		version = self._schema_version()
 		if version == SCHEMA_VERSION:
 			return
-		if version is not None and version != SCHEMA_VERSION:
+		if version is not None:
 			raise WenSuoRuntimeError(
 				f'索引版本 {version} 与当前程序要求的 {SCHEMA_VERSION} 不兼容；'
 				f'请删除索引目录 {self.index_dir} 后重新同步'
 			)
 		self._retry_locked(lambda: self.conn.executescript(SCHEMA_SQL))
-		self._retry_locked(
-			lambda: self.conn.execute(
-				"INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
-			)
-		)
 
 	def _schema_version(self) -> int | None:
 		exists = self.conn.execute(
@@ -207,7 +208,9 @@ class Store:
 		if exists is None:
 			return None
 		row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-		return int(row['value']) if row is not None else None
+		if row is None:
+			raise WenSuoRuntimeError('索引缺少 schema_version；请删除索引目录后重新同步')
+		return int(row['value'])
 
 	@staticmethod
 	def _retry_locked(action: Callable[[], Any], *, timeout: float = 30.0) -> None:
@@ -313,7 +316,7 @@ class Store:
 		self.conn.execute('DELETE FROM doc_tags WHERE doc_id = ?', (doc['doc_id'],))
 		self.conn.executemany(
 			'INSERT OR IGNORE INTO doc_tags(doc_id, tag) VALUES (?, ?)',
-			[(doc['doc_id'], tag) for tag in _loads(doc['tags'], [])],
+			[(doc['doc_id'], tag) for tag in _loads(doc['tags'])],
 		)
 
 	def delete_document(self, doc_id: str) -> None:
@@ -384,10 +387,7 @@ class Store:
 		).fetchone()
 		if row is None:
 			return None
-		data = dict(row)
-		data['title_path'] = _loads(data['title_path'], [])
-		data['location'] = Location.from_dict(_loads(data['location'], {'kind': 'section'}))
-		return data
+		return self._chunk_row(row)
 
 	def chunks_for_doc(self, doc_id: str) -> list[dict[str, Any]]:
 		rows = self.conn.execute('SELECT * FROM chunks WHERE doc_id = ? ORDER BY ordinal', (doc_id,)).fetchall()
@@ -396,8 +396,11 @@ class Store:
 	@staticmethod
 	def _chunk_row(row: sqlite3.Row) -> dict[str, Any]:
 		data = dict(row)
-		data['title_path'] = _loads(data['title_path'], [])
-		data['location'] = Location.from_dict(_loads(data['location'], {'kind': 'section'}))
+		data['title_path'] = _loads(data['title_path'])
+		try:
+			data['location'] = Location.from_dict(_loads(data['location']))
+		except (KeyError, TypeError, ValueError) as exc:
+			raise WenSuoRuntimeError('索引位置数据损坏；请删除索引目录后重新同步') from exc
 		return data
 
 	def docs_with_filters(self, where_sql: str, params: list[Any]) -> list[dict[str, Any]]:
@@ -409,7 +412,7 @@ class Store:
 		documents: list[dict[str, Any]] = []
 		for row in rows:
 			data = dict(row)
-			data['tags'] = _loads(data['tags'], [])
+			data['tags'] = _loads(data['tags'])
 			documents.append(data)
 		return documents
 

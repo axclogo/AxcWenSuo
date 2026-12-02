@@ -61,7 +61,7 @@ uv run pytest
 
 ### 发布新版本的模型（`models-v1` 已发布；换模型或 revision 时用新标签）
 1. 导出（torch 等只临时安装，不进项目依赖）：
-   `uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5`
+   `uv run --python 3.13 --with torch --with transformers --with onnx --with onnxruntime --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5`
    脚本会校验 opset、单文件、可加载、输出名与形状，并打印两个文件的 SHA-256。同一 revision 重复导出结果逐字节相同。
    当前 revision 的哈希：`model.onnx` = `766903529093e202cd43e0f94a621c776b37085d36f48d3b42a623a308a0819e`（94,859,070 字节），
    `tokenizer.json` = `48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26`（439,125 字节）。

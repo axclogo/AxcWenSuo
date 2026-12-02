@@ -40,13 +40,6 @@ def _inputs() -> list:
 		helper.make_tensor_value_info('token_type_ids', TensorProto.INT64, ['batch', 'seq']),
 	]
 
-def _save(model_dir: Path, nodes: list, outputs: list) -> None:
-	graph = helper.make_graph(nodes, 'fake-model', _inputs(), outputs)
-	model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)], producer_name='wensuo-tests')
-	model.ir_version = 9
-	onnx.checker.check_model(model)
-	onnx.save(model, str(model_dir / 'model.onnx'))
-
 def make_embedder_dir(model_dir: Path, texts: list[str]) -> Path:
 	"""Fake char-lookup embedder. 按字符查表的假向量模型。"""
 	model_dir.mkdir(parents=True, exist_ok=True)

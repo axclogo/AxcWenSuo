@@ -65,7 +65,6 @@ class ParsedDocument:
 	aliases: list[str] = field(default_factory=list)
 	scope_hint: str | None = None
 	format: str = ''
-	warnings: list[str] = field(default_factory=list)
 	source_sha256: str = ''
 
 	@property
@@ -92,11 +91,13 @@ def document_title(meta_title: Any, blocks: list[Block], doc_id: str) -> str:
 	return Path(doc_id).stem
 
 def normalize_meta_list(value: Any) -> list[str]:
+	if value is None:
+		return []
 	if isinstance(value, str):
-		return [value] if value.strip() else []
-	if isinstance(value, list):
-		return [item.strip() for item in value if isinstance(item, str) and item.strip()]
-	return []
+		value = [value]
+	if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+		raise ParseError('文件头 tags/aliases 必须是非空字符串或非空字符串列表')
+	return [item.strip() for item in value]
 
 def _normalize_title(value: str) -> str:
 	return unicodedata.normalize('NFC', value).strip()

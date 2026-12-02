@@ -52,6 +52,7 @@ from axc_wensuo.models import (
 	SyncStatus,
 )
 from axc_wensuo.parsers import ParseError, find_section, parse_file, parser_version_for, remove_parsed_cache
+from axc_wensuo.parsers.docling import DoclingParser
 from axc_wensuo.rerank import Reranker, rerank_model_identity, rerank_ready
 from axc_wensuo.search import SearchEngine, SearchRequest, SearchResources
 from axc_wensuo.source import FileEntry, resolve_scope, scan, stat_changed
@@ -157,6 +158,7 @@ class KnowledgeBase:
 			self.store = Store(self.config.index_dir)
 		except (OSError, sqlite3.Error) as exc:
 			raise WenSuoRuntimeError(f'无法打开索引：{exc}') from exc
+		self._docling = DoclingParser()
 		self._tokenizer: Tokenizer | None = None
 		self._embedder: Embedder | None = None
 		self._embedder_signature: tuple[tuple[int, int], ...] | None = None
@@ -206,10 +208,6 @@ class KnowledgeBase:
 			self._reranker = Reranker(config.rerank.model_dir, threads=config.threads)
 		return self._reranker
 
-	def model_dir(self) -> Path:
-		self._check_access()
-		return model_dir_for(self.config.dense, self.config.models_dir)
-
 	@_runtime_errors
 	def sync(
 		self,
@@ -250,6 +248,7 @@ class KnowledgeBase:
 
 	def _sync(self, config: Config, progress: ProgressCallback | None) -> SyncReport:
 		started = time.monotonic()
+		index_status(self.store)
 		with sync_stage('scan'):
 			with self.store.transaction():
 				self.store.set_meta_many({'sync_state': 'running_or_interrupted'})
@@ -321,7 +320,7 @@ class KnowledgeBase:
 		jobs: list[FileEntry] = []
 		for entry in files:
 			doc = docs.get(entry.doc_id)
-			if doc is None or force_all:
+			if doc is None or force_all or doc['parser'] != parser_version_for(entry.path.suffix):
 				jobs.append(entry)
 				continue
 			if not stat_changed(entry, doc):
@@ -401,9 +400,7 @@ class KnowledgeBase:
 
 	def _index_file(self, entry: FileEntry, config: Config, dense_identity: str | None) -> None:
 		with sync_stage('parse', entry.doc_id):
-			parsed = parse_file(entry.path, entry.doc_id, index_dir=config.index_dir)
-		for warning in parsed.warnings:
-			logger.warning('%s：%s', entry.doc_id, warning)
+			parsed = parse_file(entry.path, entry.doc_id, index_dir=config.index_dir, docling=self._docling)
 		scope = resolve_scope(entry.doc_id, parsed.scope_hint, config.scope_rules)
 		settings = IndexSettings(
 			config.chunk.max_chars,
@@ -618,7 +615,7 @@ class KnowledgeBase:
 		digest = file_sha256(path)
 		if opts.expected_sha256 is not None and opts.expected_sha256 != digest:
 			raise WenSuoRuntimeError(f'文档版本已变化：{doc_id}')
-		parsed = parse_file(path, doc_id, index_dir=self.config.index_dir)
+		parsed = parse_file(path, doc_id, index_dir=self.config.index_dir, docling=self._docling)
 		if parsed.source_sha256 != digest or file_sha256(path) != digest:
 			raise WenSuoRuntimeError(f'读取期间文档发生变化：{doc_id}')
 		text = parsed.text
@@ -744,8 +741,9 @@ class KnowledgeBase:
 		from axc_wensuo.evaluate import load_queries
 
 		self._auto_sync()
-		queries = load_queries(queries_path, default_k=k)
-		return run_evaluate(lambda request: self._engine(request.mode).search(request), queries, modes, k=k)
+		queries = load_queries(queries_path)
+		with self.store.snapshot():
+			return run_evaluate(lambda request: self._engine(request.mode).search(request), queries, modes, k=k)
 
 	@_runtime_errors
 	def gaps(self, *, limit: int = 50) -> GapsResult:
@@ -770,6 +768,7 @@ class KnowledgeBase:
 			raise WenSuoRuntimeError('操作进行中，不能关闭 KnowledgeBase')
 		if not self._closed:
 			self.store.close()
+			self._docling.close()
 			self._embedder = None
 			self._reranker = None
 			self._tokenizer = None
@@ -792,11 +791,9 @@ def _format_modified(timestamp: float) -> str:
 def _directory_size(directory: Path) -> int:
 	return sum(path.stat().st_size for path in directory.rglob('*') if path.is_file())
 
-def _model_file_signature(model_dir: Path) -> tuple[tuple[int, int], ...] | None:
-	try:
-		stats = [(Path(model_dir) / name).stat() for name in MODEL_FILENAMES]
-	except OSError:
-		return None
+def _model_file_signature(model_dir: Path) -> tuple[tuple[int, int], ...]:
+	directory = require_model(model_dir)
+	stats = [(directory / name).stat() for name in MODEL_FILENAMES]
 	return tuple((stat.st_mtime_ns, stat.st_size) for stat in stats)
 
 

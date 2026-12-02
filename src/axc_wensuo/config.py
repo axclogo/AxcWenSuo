@@ -132,7 +132,7 @@ def load_global_config() -> GlobalConfig:
 	default = data.get('default')
 	if default is not None and not isinstance(default, str):
 		raise ConfigError(f'{path}: default 必须是字符串')
-	raw_kbs = data.get('kbs') or {}
+	raw_kbs = data.get('kbs', {})
 	if not isinstance(raw_kbs, dict):
 		raise ConfigError(f'{path}: kbs 必须是映射')
 	kbs: dict[str, Path] = {}
@@ -201,6 +201,8 @@ def _load_raw_config(root_path: Path, kb_config_file: Path | None) -> tuple[Path
 	config_file = kb_config_file or (root_path / KB_CONFIG_NAME)
 	config_files = [path for path in (global_config_path(), config_file) if path.is_file()]
 	if not config_file.is_file():
+		if kb_config_file is not None or config_file.exists():
+			raise ConfigError(f'配置文件不存在或不是普通文件：{config_file}')
 		return config_file, {}, config_files
 	data = _read_yaml(config_file)
 	if not isinstance(data, dict):

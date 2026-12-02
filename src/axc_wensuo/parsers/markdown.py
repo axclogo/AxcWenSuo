@@ -10,6 +10,7 @@ import yaml
 from axc_wensuo.parsers.base import (
 	Block,
 	ParsedDocument,
+	ParseError,
 	Table,
 	document_title,
 	normalize_meta_list,
@@ -21,12 +22,13 @@ RULE_RE = re.compile(r'^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,
 LIST_RE = re.compile(r'^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+')
 SEPARATOR_CELL_RE = re.compile(r'^:?-{1,}:?$')
 META_KEYS = ('title', 'tags', 'aliases', 'scope')
+PARSER_VERSION = 2
 
 
 def parse_markdown(doc_id: str, text: str) -> ParsedDocument:
 	lines = text.splitlines(keepends=True)
 	offsets = _offsets(lines)
-	meta, body_start, warnings = _front_matter(lines)
+	meta, body_start = _front_matter(lines)
 	blocks = _parse_blocks(text, lines, offsets, body_start)
 	scope_hint = meta.get('scope')
 	return ParsedDocument(
@@ -39,7 +41,6 @@ def parse_markdown(doc_id: str, text: str) -> ParsedDocument:
 		aliases=normalize_meta_list(meta.get('aliases')),
 		scope_hint=scope_hint.strip() if isinstance(scope_hint, str) and scope_hint.strip() else None,
 		format='markdown',
-		warnings=warnings,
 	)
 
 def _offsets(lines: list[str]) -> list[int]:
@@ -54,27 +55,30 @@ def _offsets(lines: list[str]) -> list[int]:
 def _line_end(offsets: list[int], lines: list[str], index: int) -> int:
 	return offsets[index] + len(lines[index].rstrip('\r\n'))
 
-def _front_matter(lines: list[str]) -> tuple[dict[str, Any], int, list[str]]:
+def _front_matter(lines: list[str]) -> tuple[dict[str, Any], int]:
 	if not lines or lines[0].strip() != '---':
-		return {}, 0, []
+		return {}, 0
 	end: int | None = None
 	for index in range(1, len(lines)):
 		if lines[index].strip() in ('---', '...'):
 			end = index
 			break
 	if end is None:
-		return {}, 0, ['文件头 YAML 未闭合，按正文处理']
+		raise ParseError('文件头 YAML 未闭合')
 	raw = ''.join(lines[1:end])
 	try:
 		data = yaml.safe_load(raw)
-	except yaml.YAMLError:
-		return {}, 0, ['文件头 YAML 解析失败，按正文处理']
+	except yaml.YAMLError as exc:
+		raise ParseError(f'文件头 YAML 解析失败：{exc}') from exc
 	if data is None:
 		data = {}
 	if not isinstance(data, dict):
-		return {}, 0, ['文件头 YAML 不是映射，按正文处理']
+		raise ParseError('文件头 YAML 必须是映射')
 	meta = {key: data[key] for key in META_KEYS if key in data}
-	return meta, end + 1, []
+	for key in ('title', 'scope'):
+		if key in meta and (not isinstance(meta[key], str) or not meta[key].strip()):
+			raise ParseError(f'文件头 {key} 必须是非空字符串')
+	return meta, end + 1
 
 def _parse_blocks(text: str, lines: list[str], offsets: list[int], start: int) -> list[Block]:
 	blocks: list[Block] = []

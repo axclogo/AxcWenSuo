@@ -28,18 +28,18 @@ class Location:
 
 	@classmethod
 	def from_dict(cls, data: dict[str, Any]) -> Location:
-		return cls(
-			kind=str(data['kind']),
-			start=data.get('start'),
-			end=data.get('end'),
-			sheet=data.get('sheet'),
-			row_start=data.get('row_start'),
-			row_end=data.get('row_end'),
-		)
+		kind = data['kind']
+		if kind in ('lines', 'page', 'slide'):
+			return cls(kind, start=data['start'], end=data['end'])
+		if kind == 'sheet':
+			return cls(kind, sheet=data['sheet'], row_start=data['row_start'], row_end=data['row_end'])
+		if kind == 'section':
+			return cls(kind)
+		raise ValueError(f'未知位置类型：{kind}')
 
 	def union(self, other: Location) -> Location:
 		"""Merge two locations. 合并两个位置。"""
-		if other is None or other.kind != self.kind:
+		if other.kind != self.kind:
 			return Location('section')
 		if self.kind == 'sheet' and self.sheet != other.sheet:
 			return Location('section')
@@ -96,9 +96,9 @@ class SearchHit:
 	score: float
 	sources: dict[str, float]
 	text: str
+	doc_sha256: str
 	truncated: bool = False
 	expanded: bool = False
-	doc_sha256: str = ''
 
 	def to_dict(self) -> dict[str, Any]:
 		return {
@@ -196,7 +196,7 @@ class ChunkDetail:
 	location: Location
 	ordinal: int
 	text: str
-	doc_sha256: str = ''
+	doc_sha256: str
 
 	def to_dict(self) -> dict[str, Any]:
 		# No query, so no rank; score and sources are empty. 没有查询，因此没有 rank；score 与 sources 为空。
@@ -226,7 +226,7 @@ class ReadResult:
 	text: str
 	offset: int
 	next_offset: int | None
-	doc_sha256: str = ''
+	doc_sha256: str
 
 	def to_dict(self) -> dict[str, Any]:
 		return {

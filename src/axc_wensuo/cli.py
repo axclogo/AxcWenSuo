@@ -29,6 +29,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
 	parser = _ArgumentParser(prog='ws', description='AxcWenSuo: offline Chinese-first RAG engine')
+	parser.set_defaults(format='text', threads=None)
 	parser.add_argument('--root', help='知识库根目录')
 	parser.add_argument('--kb', help='全局配置中登记的知识库名')
 	parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
 	if args.command is None:
 		parser.print_help()
 		return 0
-	format_name = getattr(args, 'format', 'text')
+	format_name = args.format
 	try:
 		return _dispatch(args, parser)
 	except WenSuoError as exc:
@@ -149,10 +150,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 	if args.command == 'models':
-		if getattr(args, 'models_command', None) != 'download':
+		if args.models_command != 'download':
 			parser.parse_args(['models', '--help'])
 			return 0
-		config = load_config(resolve_root(args.root, args.kb)).with_threads(getattr(args, 'threads', None))
+		config = load_config(resolve_root(args.root, args.kb)).with_threads(args.threads)
 		paths = download_model(config.models_dir, force=args.force)
 		if args.format == 'json':
 			_pretty_json({'schema_version': 1, 'files': [str(path) for path in paths]})
@@ -180,11 +181,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 def _open_kb(args: argparse.Namespace) -> KnowledgeBase:
 	root = resolve_root(args.root, args.kb)
-	kb = KnowledgeBase(root)
-	threads = getattr(args, 'threads', None)
-	if threads is not None:
-		kb.config = kb.config.with_threads(threads)
-	return kb
+	config = load_config(root).with_threads(args.threads)
+	return KnowledgeBase(root, config=config)
+
 
 def _run_search(kb: KnowledgeBase, args: argparse.Namespace) -> int:
 	filters = Filters(

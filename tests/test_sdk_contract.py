@@ -313,13 +313,14 @@ def test_missing_docs_extension_is_visible_in_strict_sync(kb_factory, monkeypatc
 		assert reopened.sync_status().issues[0].reason == '缺少 docs 扩展'
 
 
-def test_legacy_index_status_is_unknown_until_sync(kb_factory):
+def test_missing_sync_status_is_corruption(kb_factory):
 	kb = kb_factory({'a.md': DOC})
 	kb.sync()
-	kb.store.conn.execute("DELETE FROM meta WHERE key IN ('sync_state', 'sync_issues')")
-	assert kb.sync_status().state == 'unknown'
-	assert kb.search('鲸鱼', options=NO_WRITE).sync_status.incomplete
-	assert not kb.search('鲸鱼', options=SearchOptions(strict=True)).sync_status.incomplete
+	kb.store.conn.execute("DELETE FROM meta WHERE key = 'sync_state'")
+	with pytest.raises(WenSuoRuntimeError, match='同步状态'):
+		kb.sync_status()
+	with pytest.raises(WenSuoRuntimeError, match='同步状态'):
+		kb.search('鲸鱼', options=NO_WRITE)
 
 
 def test_scan_failure_is_structured_and_persisted(kb_factory, monkeypatch):
@@ -404,7 +405,7 @@ def test_docling_source_change_is_not_cached_as_parse_failure(kb_factory, monkey
 		write(kb.root, 'a.html', 'changed')
 		return object()
 
-	monkeypatch.setattr(adapter, '_convert', convert)
+	monkeypatch.setattr(adapter.DoclingParser, '_convert', lambda self, path: convert(path))
 	monkeypatch.setattr(adapter, '_build', lambda *args: ParsedDocument('a.html', 'a', 'initial', []))
 	with pytest.raises(SyncError, match='源文件发生变化') as caught:
 		kb.sync(strict=True)

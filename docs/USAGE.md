@@ -335,8 +335,8 @@ with KnowledgeBase('/data/docs') as kb:
 普通模式保留解析失败隔离。两个状态要分别读取：
 
 - `stale=True`：本次自动同步未拿到锁，使用已经存在的索引。
-- `sync_status.incomplete=True`：索引尚未建立、旧索引完整性未知、同步未完成，或存在未成功入库资料。
-- `sync_status.state`：`not_built`、`unknown`、`running_or_interrupted`、`complete`。最后一个只说明同步收尾完成，
+- `sync_status.incomplete=True`：索引尚未建立、同步未完成，或存在未成功入库资料。
+- `sync_status.state`：`not_built`、`running_or_interrupted`、`complete`。最后一个只说明同步收尾完成，
   仍需看 `incomplete` 和 `issues`，因为解析失败可以被隔离。
 - `sync_status.issues`：文件、原因和阶段。解析失败、缺少 docs 扩展、取不到文件信息、显式 include 命中的
   不支持格式都使严格模式失败。用户配置的 include/exclude、大小限制、隐藏文件等收纳规则仍然有效。
@@ -365,7 +365,7 @@ with KnowledgeBase('/data/docs') as kb:
 ### 13.3 线程、取消与关闭
 
 实例只能在创建它的线程里使用和关闭，也不能从 progress 回调重入同一实例。跨线程、重入、关闭后调用
-均明确抛 `WenSuoRuntimeError`；`close()` 同线程幂等，进行中不能关闭。关闭数据库后释放模型引用。
+均明确抛 `WenSuoRuntimeError`；`close()` 同线程幂等，进行中不能关闭。关闭数据库后释放向量、重排与 Docling 转换器引用。
 建议每个工作线程复用一个实例；需要并行时每个线程各自创建实例，模型内存也各占一份。
 
 最简单的异步调用是在同一个同步函数里完成全部生命周期：
@@ -492,7 +492,7 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 | 操作 | 可能的写入或其他副作用 |
 | --- | --- |
 | 构造 KnowledgeBase | 创建索引目录、初始化 SQLite/schema、管理 WAL/SHM |
-| 默认 search / read / list_docs / list_scopes | 自动同步、索引和缓存写入、解析警告日志；search 还可能写 gaps |
+| 默认 search / read / list_docs / list_scopes | 自动同步、索引和缓存写入、解析失败或空文档日志；search 还可能写 gaps |
 | search(sync=False) | 仍可能写 gaps；与是否有结果无关，缺失标识符也会触发 |
 | search(sync=False, record_gaps=False) | 查询代码无数据库/解析缓存/缺口写入；无主动日志输出 |
 | read(sync=False) | 仍可能生成 Docling 解析缓存，不属于无写入搜索选项 |
@@ -505,14 +505,22 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 
 1. 默认解析失败隔离、自动同步策略不变；需要强完整性的宿主主动启用 strict。
 2. JSON schema 仍为 1，新增返回字段为兼容扩展；严格限制字段集合的消费者需接受新增字段。
-3. SQLite 表结构版本不变，不需要删库迁移；旧索引首次同步前完整性标为 unknown。
-   切段版本升为 3 以修正位置合并，首次同步自动重新切段，未变文本的向量复用缓存。
+3. SQLite 索引协议升为 4，同步状态是必需字段。不读取旧索引、不自动迁移；启动即提示版本不兼容。
+   升级前停止所有旧实例，保留源文档和配置；需要留存的 gaps 先通过旧版公开 API 导出。
+   显式删除旧 index_dir 或将它移到知识库扫描范围外，或配置全新的 index_dir，再以 0.3.0 执行 `sync(strict=True)` 重建。
+   不要删除源文档或模型目录，也不要手改 schema_version；重建会重新生成向量和解析缓存。
 4. 多个 file_types 改为符合语义的 OR，可能比旧版本返回更多结果。
 5. 新增 `.py/.js/.ts/.json/.yaml/.yml/.toml/.rst` 默认按纯文本收纳，保留行号，无语言语法分析；
    宿主可配置 include/exclude 控制范围。`wensuo.yaml`、`synonyms.yaml` 仍排除。
 6. 跨线程、重入、关闭后调用更早得到领域错误；`sync=False` 且未建索引、缺向量时也会明确失败。
 7. 文档哈希复用现有索引字段；向量模型两份文件任一变化都会触发编码器重新加载。
 8. 原来用 `entry='eval'` 关闭搜索缺口记录的调用方必须改为 `record_gaps=False`，不提供兼容分支。
+9. Markdown 首行 `---` 表示文件头；未闭合、非法 YAML、title/scope 非空字符串约束和 tags/aliases
+   字符串类型约束失败均计为解析失败，不再按正文索引；其他未定义头部字段仍不参与索引。
+10. Docling 使用当前版本类型契约，XLSX 行号取实际来源坐标，无可靠来源时为 section。
+    Markdown 解析器版本为 2、Docling 适配层为 3；同版本索引内解析器升级也会触发对应文档重解析。
+11. 模型必须满足文档契约：向量输出名为 embedding；tokenizer 必须声明 [CLS]/[SEP]，不猜测替代记号。
+    重排只接受单个输出、每样本一或两个有限 logits，temperature 必须为正且校准参数有限。
 
 
 本次本机关键词基准（单线程、2,500 段、200 查询；命令为
@@ -520,12 +528,13 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 
 | 指标 | 0.2.1 基线 | 本次修改 |
 | --- | --- | --- |
-| 查询 p95 | 11.33 ms | 10.76 ms |
-| 首次建索引 | 0.726 s | 0.680 s |
-| 单文件变化同步 | 19.19 ms | 20.09 ms |
-| 1 万文件无变化同步 p95 | 208.63 ms | 156.98 ms |
+| 查询 p95 | 15.30 ms | 14.29 ms |
+| 首次建索引 | 0.895 s | 1.227 s |
+| 单文件变化同步 | 25.68 ms | 19.26 ms |
+| 1 万文件无变化同步 p95 | 338.63 ms | 210.33 ms |
 
-单次本机测量有运行噪声，仅用于排查明显性能退化；没有据此声称检索质量或模型推理速度提升。
+单次本机测量有运行噪声：本次首次建索引耗时高于基线，查询与增量同步耗时较低。
+这些数据不构成性能提升承诺，也不能据此判断检索质量或模型推理速度。
 
 ## 14. 发给宿主的 0.3.0 重新对接提示词
 
@@ -538,8 +547,10 @@ max_chars 对扩展后的文本截断，truncated 为 True 时 location 仍覆�
 
 1. 依赖与迁移
    锁定 axc-wensuo==0.3.0（通过正式发布源或提供的 wheel 安装）。
-   SQLite 表结构无需迁移或删库；切段版本升为 3，首次同步会重切并复用向量缓存。
-   切换时停止旧版写入者，不让 0.2.1 与 0.3.0 同时写同一索引。预先同步成功后再开放业务请求。
+   SQLite 索引协议为 4；旧索引直接拒绝，没有自动迁移或兼容路径。
+   停止旧实例，先导出需要留存的 gaps；保留源文档和模型，将旧 index_dir 移到扫描范围外或配置新目录。
+   使用 0.3.0 执行 sync(strict=True) 重建成功后再开放业务；不得手改 schema_version 或混用旧新实例。
+   修正非法 Markdown 文件头，不得依赖错误 YAML 退回正文；重建失败按 issues 修正后重试。
    检查新增源码/配置文本格式是否符合宿主收纳范围，必要时显式配置 include/exclude。
 
 2. 同步与错误

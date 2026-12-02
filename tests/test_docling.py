@@ -39,6 +39,21 @@ def test_office_and_html_locations(corpus_copy):
 	finally:
 		kb.close()
 
+def test_xlsx_table_uses_actual_sheet_offset(kb_factory):
+	from openpyxl import Workbook
+
+	kb = kb_factory({})
+	workbook = Workbook()
+	sheet = workbook.active
+	sheet.title = '偏移表'
+	for row, values in enumerate([['项目', '费用'], ['鲸鱼工程', 123], ['海豚工程', 456]], start=8):
+		for col, value in enumerate(values, start=3):
+			sheet.cell(row, col, value)
+	workbook.save(kb.root / 'offset.xlsx')
+	kb.sync(strict=True)
+	hit = search(kb, '鲸鱼工程', sync=False).results[0]
+	assert hit.location.to_dict() == {'kind': 'sheet', 'sheet': '偏移表', 'row_start': 9, 'row_end': 10}
+
 @pytest.mark.skipif(
 	__import__('os').environ.get('WENSUO_TEST_DOCLING_MODELS') != '1',
 	reason='需要 Docling 版面/表格模型资产；设置 WENSUO_TEST_DOCLING_MODELS=1 后运行',

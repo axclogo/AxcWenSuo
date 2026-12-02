@@ -69,10 +69,9 @@ def test_markdown_leading_heading_less_content():
 	assert doc.blocks[0].kind == 'paragraph'
 	assert doc.blocks[0].text == '前言段落'
 
-def test_broken_front_matter_is_body():
-	doc = parse_markdown('a.md', '---\ntitle: [\n---\n\n正文\n')
-	assert doc.warnings
-	assert doc.blocks[0].text.startswith('---')
+def test_broken_front_matter_is_parse_failure():
+	with pytest.raises(ParseError, match='YAML'):
+		parse_markdown('a.md', '---\ntitle: [\n---\n\n正文\n')
 
 def test_find_section():
 	doc = parse_markdown('a.md', MARKDOWN)
@@ -191,15 +190,15 @@ def test_multiline_csv_record_starts_at_first_line():
 
 
 def test_docx_heading_level_comes_from_item_level():
-	from types import SimpleNamespace
-
 	from axc_wensuo.parsers.docling import _build
 
+	doc = pytest.importorskip('docling_core.types.doc')
+
 	def heading(text: str, level: int):
-		return SimpleNamespace(text=text, level=level, label=SimpleNamespace(value='section_header'), prov=[])
+		return doc.SectionHeaderItem(self_ref='#/texts/0', text=text, orig=text, level=level, prov=[])
 
 	def paragraph(text: str):
-		return SimpleNamespace(text=text, label=SimpleNamespace(value='text'), prov=[])
+		return doc.TextItem(self_ref='#/texts/0', text=text, orig=text, label='text', prov=[])
 
 	class FakeDocument:
 		def iterate_items(self, with_groups: bool = False):

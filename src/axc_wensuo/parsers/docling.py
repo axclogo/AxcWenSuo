@@ -16,8 +16,7 @@ from axc_wensuo.models import Location
 from axc_wensuo.parsers.base import Block, ParsedDocument, ParseError, Table, document_title, render_table
 
 PARSER_NAME = 'docling'
-ADAPTER_VERSION = 2  # Bump when the adapter output changes. 适配层输出变化时加 1。
-_CONVERTER: Any = None
+ADAPTER_VERSION = 3  # Bump when the adapter output changes. 适配层输出变化时加 1。
 _SAFE_VERSION_RE = re.compile(r'[^0-9A-Za-z_.\-]+')
 
 
@@ -52,65 +51,68 @@ def remove_parsed_cache(index_dir: str | Path, sha256: str, parser_version: str)
 		return False
 	return True
 
-def parse_docling(
-	doc_id: str, path: Path, index_dir: Path, *, source_sha256: str | None = None
-) -> ParsedDocument:
-	"""Parse one file through Docling. 通过 Docling 解析单个文件。"""
-	if not docling_available():
-		raise WenSuoRuntimeError('缺少 docs 扩展：请安装 docling（pip install "axc-wensuo[docs]"）后重试')
-	digest = file_sha256(path)
-	if source_sha256 is not None and digest != source_sha256:
-		raise WenSuoRuntimeError('解析前源文件发生变化，请重试')
-	cache_file = parsed_cache_path(index_dir, digest, cache_version())
-	if cache_file.is_file():
-		return _read_cache(cache_file, doc_id)
-	document = _convert(path)
-	parsed = _build(doc_id, path.suffix.lower(), document)
-	if file_sha256(path) != digest:
-		raise WenSuoRuntimeError('解析期间源文件发生变化，请重试')
-	_write_cache(cache_file, parsed)
-	return parsed
+class DoclingParser:
+	"""Own converter resources within one knowledge base. 转换器资源属于单个知识库实例。"""
 
-def _convert(path: Path) -> Any:
-	global _CONVERTER
-	if _CONVERTER is None:
-		from docling.document_converter import DocumentConverter
+	def __init__(self) -> None:
+		self._converter: Any = None
 
-		_CONVERTER = DocumentConverter()
-	from docling.exceptions import ConversionError
+	def close(self) -> None:
+		self._converter = None
 
-	try:
-		result = _CONVERTER.convert(str(path))
-	except ConversionError as exc:
-		raise ParseError(f'Docling 解析失败：{exc}') from exc
-	return result.document
+	def parse(
+		self, doc_id: str, path: Path, index_dir: Path, *, source_sha256: str | None = None
+	) -> ParsedDocument:
+		"""Parse one file through Docling. 通过 Docling 解析单个文件。"""
+		if not docling_available():
+			raise WenSuoRuntimeError('缺少 docs 扩展：请安装 docling（pip install "axc-wensuo[docs]"）后重试')
+		digest = file_sha256(path)
+		if source_sha256 is not None and digest != source_sha256:
+			raise WenSuoRuntimeError('解析前源文件发生变化，请重试')
+		cache_file = parsed_cache_path(index_dir, digest, cache_version())
+		if cache_file.is_file():
+			return _read_cache(cache_file, doc_id)
+		document = self._convert(path)
+		parsed = _build(doc_id, path.suffix.lower(), document)
+		if file_sha256(path) != digest:
+			raise WenSuoRuntimeError('解析期间源文件发生变化，请重试')
+		_write_cache(cache_file, parsed)
+		return parsed
+
+	def _convert(self, path: Path) -> Any:
+		if self._converter is None:
+			from docling.document_converter import DocumentConverter
+
+			self._converter = DocumentConverter()
+		from docling.exceptions import ConversionError
+
+		try:
+			result = self._converter.convert(str(path))
+		except ConversionError as exc:
+			raise ParseError(f'Docling 解析失败：{exc}') from exc
+		return result.document
 
 def _build(doc_id: str, extension: str, document: Any) -> ParsedDocument:
+	from docling_core.types.doc import GroupItem, TableItem, TextItem
+
 	collector = _BlockCollector(extension)
 	sheet: str | None = None
 	sheet_level: int | None = None
 	for item, level in document.iterate_items(with_groups=True):
-		label = _label(item)
-		if label == 'sheet':
-			sheet, sheet_level = str(getattr(item, 'name', '') or ''), level
+		if isinstance(item, GroupItem) and item.label.value == 'sheet':
+			sheet, sheet_level = item.name, level
 			continue
 		if sheet_level is not None and level <= sheet_level:
 			sheet, sheet_level = None, None
-		if 'table' in label:
+		if isinstance(item, TableItem):
 			collector.add_table(item, sheet)
-			continue
-		text = str(getattr(item, 'text', '') or '')
-		if not text.strip():
-			continue
-		if 'section_header' in label or label in ('title', 'doc_title'):
-			collector.add_heading(item, text, sheet)
-		else:
-			collector.add_text('list' if 'list' in label else 'paragraph', text, item, sheet)
+		elif isinstance(item, TextItem) and item.text.strip():
+			if item.label.value in ('section_header', 'title'):
+				collector.add_heading(item, item.text, sheet)
+			else:
+				kind = 'list' if item.label.value == 'list_item' else 'paragraph'
+				collector.add_text(kind, item.text, item, sheet)
 	return collector.document(doc_id)
-
-def _label(item: Any) -> str:
-	raw = getattr(item, 'label', '')
-	return str(getattr(raw, 'value', raw)).lower()
 
 @dataclass(frozen=True)
 class _BlockMeta:
@@ -130,8 +132,7 @@ class _BlockCollector:
 
 	def add_heading(self, item: Any, text: str, sheet: str | None) -> None:
 		# Heading depth is the item's own level, not its tree depth. 标题级别取条目自带的 level，不是树深度。
-		level = getattr(item, 'level', None)
-		heading_level = min(level, 6) if isinstance(level, int) and level > 0 else 1
+		heading_level = min(item.level, 6) if item.label.value == 'section_header' else 1
 		location = _item_location(item, self.extension, sheet=sheet)
 		self._append(
 			'heading',
@@ -177,22 +178,24 @@ class _BlockCollector:
 		)
 
 def _table_rows(item: Any) -> list[list[str]]:
-	data = getattr(item, 'data', None)
-	grid = getattr(data, 'grid', None) if data is not None else None
+	grid = item.data.grid
 	if not grid:
 		raise ParseError('Docling 表格缺少单元格数据')
-	return [[str(getattr(cell, 'text', '') or '') for cell in row] for row in grid]
+	return [[cell.text for cell in row] for row in grid]
 
 def _item_location(item: Any, extension: str, *, sheet: str | None = None, rows: Any = None) -> Location:
-	provenance = getattr(item, 'prov', None) or []
-	pages = [int(p.page_no) for p in provenance if getattr(p, 'page_no', None) is not None]
+	pages = [p.page_no for p in item.prov]
 	if extension == '.pdf' and pages:
 		return Location(kind='page', start=min(pages), end=max(pages))
 	if extension == '.pptx' and pages:
 		return Location(kind='slide', start=min(pages), end=max(pages))
-	if extension == '.xlsx' and sheet:
-		row_end = max(2, len(rows)) if rows else 2
-		return Location(kind='sheet', sheet=sheet, row_start=2, row_end=row_end)
+	if extension == '.xlsx' and sheet and len(item.prov) == 1:
+		box = item.prov[0].bbox
+		if box.coord_origin.value == 'TOPLEFT' and box.t >= 0 and box.b > box.t:
+			if float(box.t).is_integer() and float(box.b).is_integer():
+				# Excel provenance uses zero-based, half-open row coordinates. Excel 来源是零起始、右开的行区间。
+				first = int(box.t) + (2 if rows and len(rows) > 1 else 1)
+				return Location(kind='sheet', sheet=sheet, row_start=first, row_end=int(box.b))
 	return Location(kind='section')
 
 def _read_cache(cache_file: Path, doc_id: str) -> ParsedDocument:
@@ -240,16 +243,16 @@ def _to_cache(parsed: ParsedDocument) -> dict[str, Any]:
 def _from_cache(doc_id: str, data: dict[str, Any]) -> ParsedDocument:
 	blocks: list[Block] = []
 	for raw in data['blocks']:
-		table_raw = raw.get('table')
+		table_raw = raw['table']
 		table = None
 		if table_raw is not None:
 			table = Table(
 				rows=table_raw['rows'],
 				header_rows=table_raw['header_rows'],
-				row_lines=table_raw.get('row_lines', []),
-				row_end_lines=table_raw.get('row_end_lines', []),
-				sheet=table_raw.get('sheet'),
-				row_start=table_raw.get('row_start'),
+				row_lines=table_raw['row_lines'],
+				row_end_lines=table_raw['row_end_lines'],
+				sheet=table_raw['sheet'],
+				row_start=table_raw['row_start'],
 			)
 		blocks.append(
 			Block(
@@ -257,8 +260,8 @@ def _from_cache(doc_id: str, data: dict[str, Any]) -> ParsedDocument:
 				start=raw['start'],
 				end=raw['end'],
 				text=raw['text'],
-				level=raw.get('level', 0),
-				label=raw.get('label'),
+				level=raw['level'],
+				label=raw['label'],
 				location=Location.from_dict(raw['location']),
 				table=table,
 			)

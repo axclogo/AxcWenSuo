@@ -59,16 +59,13 @@ class Filters:
 	def normalized(self) -> Filters:
 		return replace(
 			self,
-			scope=_dedupe(tuple(_nfc(scope) for scope in self.scope if scope)),
-			tags=_dedupe(tuple(_nfc(tag) for tag in self.tags if tag)),
+			scope=_dedupe(tuple(_nfc(scope) for scope in self.scope)),
+			tags=_dedupe(tuple(_nfc(tag) for tag in self.tags)),
 			doc_ids=_dedupe(tuple(_nfc(value) for value in self.doc_ids)),
 			tags_any=_dedupe(tuple(_nfc(value) for value in self.tags_any)),
 			file_types=normalize_file_types(self.file_types),
 			path_prefix=_nfc(self.path_prefix) if self.path_prefix else None,
 		)
-
-	def is_empty(self) -> bool:
-		return not self.to_dict()
 
 	def to_dict(self) -> dict[str, Any]:
 		"""Canonical dict for gap dedupe. 用于缺口去重的规范字典。"""

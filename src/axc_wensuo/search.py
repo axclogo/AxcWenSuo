@@ -98,7 +98,7 @@ class SearchEngine:
 		self.embedder = resources.embedder if resources else None
 		self.reranker = resources.reranker if resources else None
 		self.synonyms = resources.synonyms if resources else Synonyms([])
-		self.lexical = LexicalIndex(store, config.lexical, tokenizer)
+		self.lexical = LexicalIndex(store, config.lexical)
 		self.dense = DenseIndex(store) if self.embedder is not None else None
 
 	def search(self, request: SearchRequest) -> SearchResult:
@@ -184,7 +184,9 @@ class SearchEngine:
 
 	def _attach(self, candidates: dict[int, _Candidate]) -> list[_Candidate]:
 		data_map = self.store.chunks_by_pks(list(candidates))
-		items = [item for item in candidates.values() if item.chunk_pk in data_map]
+		if set(data_map) != set(candidates):
+			raise WenSuoRuntimeError('索引候选段缺失；请删除索引目录后重新同步')
+		items = list(candidates.values())
 		for item in items:
 			item.data = data_map[item.chunk_pk]
 		return items
