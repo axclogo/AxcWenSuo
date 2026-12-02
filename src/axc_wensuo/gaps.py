@@ -56,8 +56,5 @@ def list_gaps(store: Store, limit: int = 50) -> GapsResult:
 	]
 	return GapsResult(gaps=entries)
 
-def clear_gaps(store: Store) -> int:
-	return store.clear_gaps()
 
-
-__all__ = ['clear_gaps', 'list_gaps', 'record_gap', 'should_record']
+__all__ = ['list_gaps', 'record_gap', 'should_record']

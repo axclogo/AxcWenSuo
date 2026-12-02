@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from axc_wensuo.errors import WenSuoRuntimeError
+from axc_wensuo.errors import WenSuoRuntimeError, onnx_errors
 from axc_wensuo.hashing import file_sha256
+from axc_wensuo.model_tokens import special_ids
 
 REQUIRED_META_FIELDS = ('max_length', 'temperature', 'bias')
 
@@ -38,13 +40,15 @@ def load_rerank_meta(model_dir: str | Path) -> RerankMeta:
 	if missing:
 		raise WenSuoRuntimeError(f'重排模型 model_meta.json 缺少字段：{", ".join(missing)}')
 	max_length = _positive_int(data['max_length'], 'max_length')
+	if max_length < 4:
+		raise WenSuoRuntimeError('重排模型 max_length 必须至少为 4，以容纳查询及三个特殊记号')
 	query_max_tokens = _positive_int(data.get('query_max_tokens', 64), 'query_max_tokens')
 	passage_chars = _positive_int(data.get('passage_chars', 320), 'passage_chars')
 	temperature = _number(data['temperature'], 'temperature')
 	bias = _number(data['bias'], 'bias')
 	default_min_score = _number(data['default_min_score'], 'default_min_score') if 'default_min_score' in data else None
-	if temperature == 0:
-		raise WenSuoRuntimeError('重排模型 model_meta.json 的 temperature 不能为 0')
+	if temperature <= 0:
+		raise WenSuoRuntimeError('重排模型 model_meta.json 的 temperature 必须大于 0')
 	if default_min_score is not None and not 0 <= default_min_score <= 1:
 		raise WenSuoRuntimeError('重排模型 model_meta.json 的 default_min_score 必须在 [0, 1] 内')
 	return RerankMeta(
@@ -62,8 +66,8 @@ def _positive_int(value: object, name: str) -> int:
 	return value
 
 def _number(value: object, name: str) -> float:
-	if isinstance(value, bool) or not isinstance(value, (int, float)):
-		raise WenSuoRuntimeError(f'重排模型 model_meta.json 的 {name} 必须是数字')
+	if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+		raise WenSuoRuntimeError(f'重排模型 model_meta.json 的 {name} 必须是有限数字')
 	return float(value)
 
 def rerank_model_identity(model_dir: str | Path) -> str | None:
@@ -92,27 +96,18 @@ class Reranker:
 		if threads is not None and threads > 0:
 			options.intra_op_num_threads = threads
 		options.inter_op_num_threads = 1
-		self.session = ort.InferenceSession(
-			str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
-		)
+		with onnx_errors():
+			self.session = ort.InferenceSession(
+				str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
+			)
 		self.tokenizer = HFTokenizer.from_file(str(directory / 'tokenizer.json'))
 		self.input_names = {item.name for item in self.session.get_inputs()}
 		outputs = self.session.get_outputs()
-		if not outputs:
-			raise WenSuoRuntimeError(f'重排模型没有输出：{directory / "model.onnx"}')
+		if len(outputs) != 1:
+			raise WenSuoRuntimeError(f'重排模型必须且只能有一个输出：{directory / "model.onnx"}')
 		self.output_name = outputs[0].name
-		self.cls_id, self.sep_id = self._special_ids()
+		self.cls_id, self.sep_id = special_ids(self.tokenizer)
 		self.identity = file_sha256(directory / 'model.onnx')[:16]
-
-	def _special_ids(self) -> tuple[int, int]:
-		cls = self.tokenizer.token_to_id('[CLS]')
-		sep = self.tokenizer.token_to_id('[SEP]')
-		if cls is None or sep is None:
-			ids = self.tokenizer.encode('', add_special_tokens=True).ids
-			if len(ids) < 2:
-				raise WenSuoRuntimeError('重排模型 tokenizer.json 缺少 [CLS] / [SEP] 记号')
-			cls, sep = ids[0], ids[-1]
-		return int(cls), int(sep)
 
 	def _encode_pair(self, query: str, passage: str) -> list[int]:
 		query_limit = min(self.meta.query_max_tokens, max(1, self.meta.max_length - 3))
@@ -136,7 +131,9 @@ class Reranker:
 		feeds: dict[str, np.ndarray] = {'input_ids': input_ids, 'attention_mask': attention}
 		if 'token_type_ids' in self.input_names:
 			feeds['token_type_ids'] = type_ids
-		return np.asarray(self.session.run([self.output_name], feeds)[0], dtype=np.float32)
+		with onnx_errors():
+			output = self.session.run([self.output_name], feeds)[0]
+		return np.asarray(output, dtype=np.float32)
 
 	def score(self, query: str, passages: list[tuple[list[str], str]]) -> list[float]:
 		if not passages:
@@ -151,6 +148,8 @@ class Reranker:
 			output = self._run(sequences[start : start + batch_size])
 			if output.ndim == 1:
 				output = output[:, None]
+			if output.ndim != 2 or output.shape[1] not in (1, 2) or not np.isfinite(output).all():
+				raise WenSuoRuntimeError('重排输出必须是有限的一列或两列 logits')
 			if output.shape[1] == 1:
 				batch_logits = output[:, 0]
 			else:

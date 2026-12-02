@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from axc_wensuo.models import Location
 from axc_wensuo.parsers.base import Block, ParsedDocument, heading_title, render_table
 
-CHUNKER_VERSION = 2
+CHUNKER_VERSION = 3
 SENTENCE_CHARS = frozenset('。！？；.!?;')
 
 
@@ -304,7 +304,9 @@ def _row_end_line(table, index: int) -> int | None:
 def _table_location(block: Block, table, header_rows: int, start: int, end: int) -> Location:
 	location = block.location_or_lines()
 	if location.kind == 'sheet':
-		base = location.row_start or 1
+		if location.row_start is None:
+			return Location('section')
+		base = location.row_start
 		return Location(
 			kind='sheet',
 			sheet=location.sheet,

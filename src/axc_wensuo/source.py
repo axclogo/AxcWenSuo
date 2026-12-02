@@ -28,6 +28,7 @@ class FileEntry:
 class SkippedFile:
 	doc_id: str
 	reason: str
+	incomplete: bool = False
 
 @dataclass
 class ScanResult:
@@ -47,8 +48,7 @@ def scan(root: str | Path, config: Config) -> ScanResult:
 	max_bytes = config.max_file_mb * 1024 * 1024
 	files: list[FileEntry] = []
 	skipped: list[SkippedFile] = []
-
-	for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+	for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False, onerror=_scan_error):
 		current = Path(dirpath)
 		dirnames[:] = sorted(
 			name
@@ -59,8 +59,6 @@ def scan(root: str | Path, config: Config) -> ScanResult:
 			if name.startswith('.'):
 				continue
 			extension = Path(name).suffix.lower()
-			if extension not in SUPPORTED_EXTENSIONS:
-				continue
 			path = current / name
 			doc_id = unicodedata.normalize('NFC', path.relative_to(root_path).as_posix())
 			if name in IGNORED_NAMES:
@@ -71,13 +69,17 @@ def scan(root: str | Path, config: Config) -> ScanResult:
 			if any(pattern.match(doc_id) for pattern in exclude_patterns):
 				skipped.append(SkippedFile(doc_id, '被 exclude 排除'))
 				continue
+			if extension not in SUPPORTED_EXTENSIONS:
+				if include_patterns:
+					skipped.append(SkippedFile(doc_id, f'不支持的扩展名：{extension or "无扩展名"}', incomplete=True))
+				continue
 			if extension in DOCS_EXTENSIONS and not docs_available:
-				skipped.append(SkippedFile(doc_id, '缺少 docs 扩展'))
+				skipped.append(SkippedFile(doc_id, '缺少 docs 扩展', incomplete=True))
 				continue
 			try:
 				stat = path.stat()
 			except OSError as exc:
-				skipped.append(SkippedFile(doc_id, f'无法读取文件信息：{exc}'))
+				skipped.append(SkippedFile(doc_id, f'无法读取文件信息：{exc}', incomplete=True))
 				continue
 			if stat.st_size > max_bytes:
 				skipped.append(SkippedFile(doc_id, f'超过 max_file_mb（{config.max_file_mb} MB）'))
@@ -136,3 +138,6 @@ def resolve_scope(doc_id: str, meta_scope: str | None, rules: tuple[ScopeRule, .
 	if '/' in doc_id and first:
 		return unicodedata.normalize('NFC', first)
 	return ROOT_SCOPE
+
+def _scan_error(error: OSError) -> None:
+	raise error

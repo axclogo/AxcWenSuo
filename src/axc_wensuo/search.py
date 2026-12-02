@@ -6,10 +6,10 @@ from dataclasses import dataclass, field
 
 from axc_wensuo.config import Config
 from axc_wensuo.dense import DenseIndex, Embedder
-from axc_wensuo.errors import ConfigError
+from axc_wensuo.errors import ConfigError, WenSuoRuntimeError
 from axc_wensuo.filters import Filters
 from axc_wensuo.lexical import LexicalIndex
-from axc_wensuo.models import Location, SearchHit, SearchResult
+from axc_wensuo.models import Location, SearchDiagnostics, SearchHit, SearchResult
 from axc_wensuo.rerank import Reranker
 from axc_wensuo.store import Store
 from axc_wensuo.synonyms import Synonyms
@@ -40,6 +40,29 @@ class SearchRequest:
 	mode: str | None = None
 	stale: bool = False
 	expand_section: bool = False
+	candidates: int | None = None
+	diagnostics: bool = False
+	missing_scope: str = 'global'
+
+	def __post_init__(self) -> None:
+		if not isinstance(self.query, str) or not self.query.strip():
+			raise ConfigError('query 必须是非空字符串')
+		if len(self.query) > MAX_QUERY_CHARS:
+			raise ConfigError(f'查询最长 {MAX_QUERY_CHARS} 个码点，当前 {len(self.query)} 个')
+		for name in ('top_k', 'max_chars', 'candidates'):
+			value = getattr(self, name)
+			if name == 'candidates' and value is None:
+				continue
+			if type(value) is not int or value <= 0:
+				raise ConfigError(f'{name} 必须是正整数')
+		if self.mode is not None and self.mode not in MODES:
+			raise ConfigError(f'未知检索模式：{self.mode}；可选：{", ".join(MODES)}')
+		if self.missing_scope not in ('global', 'filtered'):
+			raise ConfigError('missing_scope 必须是 global 或 filtered')
+		if self.min_score is not None and (
+			type(self.min_score) not in (int, float) or not 0 <= self.min_score <= 1
+		):
+			raise ConfigError('min_score 必须是 [0, 1] 内的数字或 None')
 
 @dataclass
 class SearchResources:
@@ -75,7 +98,7 @@ class SearchEngine:
 		self.embedder = resources.embedder if resources else None
 		self.reranker = resources.reranker if resources else None
 		self.synonyms = resources.synonyms if resources else Synonyms([])
-		self.lexical = LexicalIndex(store, config.lexical, tokenizer)
+		self.lexical = LexicalIndex(store, config.lexical)
 		self.dense = DenseIndex(store) if self.embedder is not None else None
 
 	def search(self, request: SearchRequest) -> SearchResult:
@@ -83,38 +106,55 @@ class SearchEngine:
 		reranking = self._reranking_active(request.mode)
 		self._validate(request, reranking)
 		identifiers = extract_identifiers(request.query)
-		missing = [item for item in identifiers if not _present(self.store, item)]
+		missing = [item for item in identifiers if not self._present(item, request)]
 		tokens = self._query_tokens(request.query)
 		candidates = self._recall(request, tokens)
+		diagnostics = self._diagnostics(request, candidates)
 		items = self._attach(candidates)
-		if not items:
-			return self._result(request, [], identifiers, missing)
 		self._fuse(items)
 		self._layers(items, identifiers)
 		self._sort_by_fused(items)
-		if reranking:
+		if reranking and items:
+			diagnostics.rerank_executed = True
+			diagnostics.rerank_inputs = min(len(items), self.config.rerank.top_k)
 			items = self._rerank(request.query, items, request.min_score)
 		items = self._limit(items, request.top_k, request.expand_section)
 		hits = self._hits(items, reranking, request)
-		return self._result(request, hits, identifiers, missing)
+		result = self._result(request, hits, identifiers, missing)
+		diagnostics.returned = len(hits)
+		result.diagnostics = diagnostics if request.diagnostics else None
+		return result
+
+	def _diagnostics(self, request: SearchRequest, candidates: dict[int, _Candidate]) -> SearchDiagnostics:
+		mode = request.mode or ('fused' if self.embedder is not None else 'lexical')
+		if mode == 'fused' and self.embedder is None:
+			mode = 'lexical'
+		if self._reranking_active(request.mode):
+			mode = 'rerank'
+		return SearchDiagnostics(
+			mode=mode, candidates=request.candidates or self.config.fusion.candidates,
+			filters=request.filters.normalized().to_dict(), missing_scope=request.missing_scope,
+			lexical_candidates=sum('lexical' in item.sources for item in candidates.values()),
+			dense_candidates=sum('dense' in item.sources for item in candidates.values()),
+			unique_candidates=len(candidates), rerank_enabled=self._reranking_active(request.mode),
+		)
+
+	def _present(self, identifier: str, request: SearchRequest) -> bool:
+		if request.missing_scope == 'global':
+			return _present(self.store, identifier)
+		where_sql, params = request.filters.normalized().where('c')
+		runs = self.store.filtered_ident_runs(identifier, where_sql, params)
+		return any(identifier_hit(run, identifier) for run in runs)
 
 	def _validate(self, request: SearchRequest, reranking: bool) -> None:
-		if len(request.query) > MAX_QUERY_CHARS:
-			raise ConfigError(f'查询最长 {MAX_QUERY_CHARS} 个码点，当前 {len(request.query)} 个')
-		if request.top_k <= 0:
-			raise ConfigError('top_k 必须是正整数')
-		if request.max_chars <= 0:
-			raise ConfigError('max_chars 必须是正整数')
-		if request.mode is not None and request.mode not in MODES:
-			raise ConfigError(f'未知检索模式：{request.mode}；可选：{", ".join(MODES)}')
 		if request.mode == 'rerank' and self.reranker is None:
 			raise ConfigError('未配置重排模型，不能使用 rerank 模式')
 		if request.mode == 'dense' and self.embedder is None:
 			raise ConfigError('向量检索未启用，不能使用 dense 模式')
 		if not reranking and request.min_score is not None:
 			raise ConfigError('未开启重排时不能使用 min_score 阈值（分数只能比较先后）')
-		if request.min_score is not None and not 0 <= request.min_score <= 1:
-			raise ConfigError('min_score 必须在 [0, 1] 内')
+		if reranking:
+			self._threshold(request.min_score)
 
 	def _query_tokens(self, query: str) -> list[str]:
 		# A query made only of question words keeps them. 只有疑问词的查询保留疑问词。
@@ -127,21 +167,26 @@ class SearchEngine:
 
 	def _recall(self, request: SearchRequest, tokens: list[str]) -> dict[int, _Candidate]:
 		candidates: dict[int, _Candidate] = {}
+		limit = request.candidates or self.config.fusion.candidates
 		filters = request.filters.normalized()
 		if request.mode in (None, 'lexical', 'fused', 'rerank'):
-			for hit in self.lexical.search(tokens, filters, self.config.fusion.candidates):
+			for hit in self.lexical.search(tokens, filters, limit):
 				candidates[hit.chunk_pk] = _Candidate(hit.chunk_pk, hit.chunk_id, sources={'lexical': hit.score})
 		if request.mode in (None, 'dense', 'fused', 'rerank') and self.embedder is not None:
 			assert self.dense is not None
+			if self.store.count_missing_vectors() or self.store.dense_signature() != self.embedder.identity:
+				raise WenSuoRuntimeError('索引向量不完整或模型身份不一致；请先执行 sync()')
 			query_vector = self.embedder.encode_query(request.query)
-			for hit in self.dense.search(query_vector, filters, self.config.fusion.candidates):
+			for hit in self.dense.search(query_vector, filters, limit):
 				candidate = candidates.setdefault(hit.chunk_pk, _Candidate(hit.chunk_pk, hit.chunk_id))
 				candidate.sources['dense'] = hit.score
 		return candidates
 
 	def _attach(self, candidates: dict[int, _Candidate]) -> list[_Candidate]:
 		data_map = self.store.chunks_by_pks(list(candidates))
-		items = [item for item in candidates.values() if item.chunk_pk in data_map]
+		if set(data_map) != set(candidates):
+			raise WenSuoRuntimeError('索引候选段缺失；请关闭实例后调用 KnowledgeBase.rebuild(root)')
+		items = list(candidates.values())
 		for item in items:
 			item.data = data_map[item.chunk_pk]
 		return items
@@ -177,14 +222,7 @@ class SearchEngine:
 		selected = items[: self.config.rerank.top_k]
 		passages = [(item.data['title_path'], item.data['text']) for item in selected]
 		probabilities = self.reranker.score(query, passages)
-		threshold = min_score if min_score is not None else self.config.rerank.min_score
-		if threshold is None:
-			threshold = self.reranker.meta.default_min_score
-		if threshold is None:
-			raise ConfigError(
-				'重排模型 model_meta.json 没有 default_min_score；'
-				'请在 wensuo.yaml 设置 rerank.min_score 或传入 min_score'
-			)
+		threshold = self._threshold(min_score)
 		kept: list[_Candidate] = []
 		for item, probability in zip(selected, probabilities, strict=True):
 			item.probability = probability
@@ -195,6 +233,18 @@ class SearchEngine:
 			kept.append(item)
 		kept.sort(key=lambda item: (-item.layer, -item.final, item.chunk_id))
 		return kept
+
+	def _threshold(self, min_score: float | None) -> float:
+		assert self.reranker is not None
+		threshold = min_score if min_score is not None else self.config.rerank.min_score
+		if threshold is None:
+			threshold = self.reranker.meta.default_min_score
+		if threshold is None:
+			raise ConfigError(
+				'重排模型 model_meta.json 没有 default_min_score；'
+				'请在 wensuo.yaml 设置 rerank.min_score 或传入 min_score'
+			)
+		return threshold
 
 	def _limit(self, items: list[_Candidate], top_k: int, expand_section: bool) -> list[_Candidate]:
 		counts: dict[str, int] = {}
@@ -224,6 +274,7 @@ class SearchEngine:
 					rank=rank,
 					chunk_id=item.chunk_id,
 					doc_id=data['doc_id'],
+					doc_sha256=data['doc_sha256'],
 					doc_title=data['doc_title'],
 					scope=data['scope'],
 					title_path=list(data['title_path']),

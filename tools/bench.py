@@ -50,7 +50,7 @@ WORDS = [
 	'备份',
 	'回滚',
 ]
-NO_SYNC = SearchOptions(sync=False, entry='eval')
+NO_SYNC = SearchOptions(sync=False, record_gaps=False)
 IDENTIFIERS = ['user_id', 'order_no', 'max_conn', 'v2.1', 'api_key', 'cache_ttl', 'db_url', 'retry_count']
 
 

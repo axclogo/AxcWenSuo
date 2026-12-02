@@ -10,7 +10,11 @@
 | `config.py` | 全局配置与 `wensuo.yaml` 的加载、校验、合并（命令行 > 文件 > 默认值） |
 | `errors.py` | `ConfigError`（退出码 2）、`WenSuoRuntimeError`（退出码 3） |
 | `models.py` | 对外 dataclass；`to_dict()` 即第 8.2 节 JSON |
-| `source.py` | 目录扫描、收纳规则、专题规则、变化检测、SHA-256 |
+| `source.py` | 目录扫描、收纳规则、专题规则、变化检测 |
+| `hashing.py` | 共用的文件 SHA-256 |
+| `model_tokens.py` | 向量和重排共用的特殊记号契约 |
+| `indexer.py` | 从解析结果生成索引段及词频 |
+| `sync_state.py` | 同步完整性与结构化阶段错误 |
 | `parsers/` | Markdown / TXT / CSV-TSV、可选 Docling；产出带偏移的 `Block` |
 | `chunker.py` | 按标题分单元、装箱、拆分、表格、短段合并、`chunk_id` |
 | `tokenizers.py` | `cjk_bigram`、`jieba`、标识符提取与命中判断 |
@@ -63,13 +67,13 @@
    已不存在或被排除的文件，其失败记录也一并删除。
 3. 判断是否全量重建：`chunk_sig`（切段与分词配置、`title_weight`、`scope_rules`、切段版本）变化 → 重新切段；
    `dense_sig`（模型身份）变化或存在缺向量的段 → 重新计算向量。
-4. 逐文件：大小/mtime 相同则跳过；不同则算 SHA-256，哈希相同只更新时间戳；哈希变化才重新解析。
+4. 逐文件：解析器版本变化则重解析；版本相同且大小/mtime 相同则跳过；不同则算 SHA-256，哈希相同只更新时间戳；哈希变化才重新解析。
 5. 解析失败（解码失败、CSV 格式错误、读不了文件）记录到 `failures`。之后先比大小和 mtime，再比哈希，
    解析器版本也不变就沿用失败记录、不重试；读不了的文件没有哈希，每次都重试。
 6. 每个文件的增删改在一个 `BEGIN IMMEDIATE` 事务内完成；失败文件写入失败记录并删除旧段。
 7. 收尾更新 `chunk_sig`、`dense_sig`、`built_at`、段数、`avgdl`。
 
-## 切段（版本 2）
+## 切段（版本 3，沿用版本 2 装箱规则）
 
 1. 按标题切成单元，单元末尾的分隔线丢弃。
 2. 内容短于 `min_chars` 的标题单元前并到它的第一个子章节，标题作为上下文跟着内容走。
@@ -132,3 +136,34 @@
 - 公开语料：`tests/fixtures/corpus/`（虚构内容），由 `tools/make_fixtures.py` 生成。
 - Docling 相关用例在未安装 `docs` 扩展时跳过；CI 另有一个安装 `docs` 扩展的任务。PDF 页码用例还需要版面模型资产，默认跳过。
 - 并发：两个进程同时同步、持锁查询 `stale`、索引完整性检查。
+
+
+## SDK 集成
+
+- `sync_state.py` 聚合同步完整性及结构化阶段错误，不承担同步或存储编排。
+- `meta.sync_state` 在同步写入前设为 running_or_interrupted，收尾设为 complete；
+  `meta.sync_issues` 存扫描入库问题，解析失败继续复用 failures。进程中断不清除标记。
+  索引协议为 4，初始化时原子写入同步标记；不支持旧索引，缺失状态属于损坏。
+- 严格搜索持索引写锁完成同步、完整性检查及检索；普通搜索保留 stale 策略。
+  两种模式的检索读取都包在同一个 WAL 只读事务中，缺口记录在该读事务退出后执行。
+- SearchOptions 控制同步、严格策略、缺口记录、候选数量、诊断及缺失标识符检查范围，
+  不修改实例 Config。SearchHit/ChunkDetail 的来源哈希复用 docs.sha256。
+- 实例入口检查创建线程、关闭及重入状态；外部异步示例由单个工作线程管理完整生命周期，
+  不向引擎注入线程池或关闭 SQLite 线程检查。Docling 转换器也由实例持有，close 释放，无全局共享。
+- 完整调用契约见 [使用指南第 13 节](USAGE.md#13-python-sdk-集成契约)与 [需求规范第 14 节](REQUIREMENTS.md#14-python-sdk-集成契约)。
+
+## 协议与失败边界
+
+- 当前索引协议为 4；版本不符立即失败并要求显式重建，不迁移旧结构或合成缺失同步状态。
+- Markdown 文件头无效按 ParseError 处理；缓存/索引 JSON 损坏不补空字段，模型契约不做猜测。
+- Docling 适配层按当前公开类型分派文本与表格；非文本容器/图片不生成文本块。
+  Excel 位置来自零起始、右开区间的来源坐标，缺失时返回 section，不推算行号。
+- 解析器版本与 docs.parser 比较，变化即重解析；转换器资源和模型资源均绑定 KnowledgeBase 生命周期。
+
+## 全量重建
+
+`KnowledgeBase.rebuild` 是类方法，先解析配置并持写锁，再调用 `Store.rebuild` 原地重置派生存储，
+创建临时知识库实例并复用 `_sync` 与完整性检查，最后关闭实例并释放锁。调用方无需先打开不兼容的旧索引。
+Store 的重置不解释旧 schema，只事务化删除用户表/视图并建立当前 schema，随后清理 parsed 缓存。
+SQLite 数据库文件和 WAL 保持原位，避免替换文件导致现有连接指向不同索引；无旧版适配或自动迁移。
+重置提交即失去旧索引和 gaps，后续清缓存/同步失败保留 incomplete 状态；模型与源文件不属于清理范围。

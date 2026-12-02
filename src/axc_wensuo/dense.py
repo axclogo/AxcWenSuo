@@ -13,9 +13,10 @@ import numpy as np
 
 from axc_wensuo import embedder_meta
 from axc_wensuo.config import DenseConfig
-from axc_wensuo.errors import WenSuoRuntimeError
+from axc_wensuo.errors import WenSuoRuntimeError, onnx_errors
 from axc_wensuo.filters import Filters
 from axc_wensuo.hashing import file_sha256
+from axc_wensuo.model_tokens import special_ids
 from axc_wensuo.store import Store
 
 QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
@@ -62,28 +63,18 @@ class Embedder:
 		if threads is not None and threads > 0:
 			options.intra_op_num_threads = threads
 		options.inter_op_num_threads = 1
-		self.session = ort.InferenceSession(
-			str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
-		)
+		with onnx_errors():
+			self.session = ort.InferenceSession(
+				str(directory / 'model.onnx'), sess_options=options, providers=['CPUExecutionProvider']
+			)
 		self.tokenizer = HFTokenizer.from_file(str(directory / 'tokenizer.json'))
 		self.input_names = {item.name for item in self.session.get_inputs()}
-		outputs = self.session.get_outputs()
-		if not outputs:
-			raise WenSuoRuntimeError(f'向量模型没有输出：{directory / "model.onnx"}')
-		self.output_name = next((item.name for item in outputs if item.name == 'embedding'), outputs[0].name)
-		self.cls_id, self.sep_id = self._special_ids()
+		if [item.name for item in self.session.get_outputs()] != ['embedding']:
+			raise WenSuoRuntimeError('向量模型必须且只能输出 embedding；请使用 tools/export_embedder.py 导出')
+		self.output_name = 'embedding'
+		self.cls_id, self.sep_id = special_ids(self.tokenizer)
 		self.identity = model_identity(directory)
 		self.dimension = self._run_ids([[self.cls_id, self.sep_id]]).shape[1]
-
-	def _special_ids(self) -> tuple[int, int]:
-		cls = self.tokenizer.token_to_id('[CLS]')
-		sep = self.tokenizer.token_to_id('[SEP]')
-		if cls is None or sep is None:
-			ids = self.tokenizer.encode('', add_special_tokens=True).ids
-			if len(ids) < 2:
-				raise WenSuoRuntimeError('tokenizer.json 缺少 [CLS] / [SEP] 记号')
-			cls, sep = ids[0], ids[-1]
-		return int(cls), int(sep)
 
 	def _content_ids(self, text: str) -> list[int]:
 		return list(self.tokenizer.encode(text, add_special_tokens=False).ids)
@@ -100,7 +91,8 @@ class Embedder:
 		feeds: dict[str, np.ndarray] = {'input_ids': input_ids, 'attention_mask': attention}
 		if 'token_type_ids' in self.input_names:
 			feeds['token_type_ids'] = np.zeros_like(input_ids)
-		outputs = self.session.run([self.output_name], feeds)[0]
+		with onnx_errors():
+			outputs = self.session.run([self.output_name], feeds)[0]
 		return np.asarray(outputs, dtype=np.float32)
 
 	def _encode_window(self, ids: list[int]) -> list[int]:
@@ -173,7 +165,7 @@ class DenseIndex:
 		blobs: list[np.ndarray] = []
 		for row in rows:
 			if row['vec'] is None:
-				continue
+				raise WenSuoRuntimeError('索引缺少向量；请先执行 sync()')
 			chunk_pks.append(int(row['id']))
 			chunk_ids.append(row['chunk_id'])
 			blobs.append(np.frombuffer(row['vec'], dtype=np.float16).astype(np.float32))
@@ -196,11 +188,6 @@ class DenseIndex:
 
 def download_model(models_dir: Path, *, force: bool = False) -> list[Path]:
 	"""Download and verify the default model. 下载并校验默认模型。"""
-	if not embedder_meta.release_published():
-		raise WenSuoRuntimeError(
-			f'默认向量模型发布包（{embedder_meta.RELEASE_TAG}）尚未发布；'
-			'请运行 tools/export_embedder.py 导出模型，并在 wensuo.yaml 中用 models_dir 指向该目录'
-		)
 	target = Path(models_dir) / embedder_meta.MODEL_NAME
 	target.mkdir(parents=True, exist_ok=True)
 	written: list[Path] = []

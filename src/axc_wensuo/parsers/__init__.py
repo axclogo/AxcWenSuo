@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from axc_wensuo.parsers.base import (
@@ -16,12 +17,14 @@ from axc_wensuo.parsers.base import (
 	normalize_meta_list,
 	render_table,
 )
-from axc_wensuo.parsers.docling import docling_available, parse_docling, remove_parsed_cache
+from axc_wensuo.parsers.docling import DoclingParser, docling_available, remove_parsed_cache
+from axc_wensuo.parsers.markdown import PARSER_VERSION as MARKDOWN_VERSION
 from axc_wensuo.parsers.markdown import parse_markdown
 from axc_wensuo.parsers.table import parse_table
 from axc_wensuo.parsers.text import decode_text, parse_text
 
-CORE_EXTENSIONS = frozenset({'.md', '.markdown', '.txt', '.csv', '.tsv'})
+TEXT_EXTENSIONS = frozenset({'.txt', '.py', '.js', '.ts', '.json', '.yaml', '.yml', '.toml', '.rst'})
+CORE_EXTENSIONS = frozenset({'.md', '.markdown', '.csv', '.tsv'}) | TEXT_EXTENSIONS
 DOCS_EXTENSIONS = frozenset({'.pdf', '.docx', '.pptx', '.xlsx', '.html', '.htm'})
 SUPPORTED_EXTENSIONS = CORE_EXTENSIONS | DOCS_EXTENSIONS
 
@@ -35,8 +38,8 @@ def docs_extra_available() -> bool:
 def parser_version_for(extension: str) -> str:
 	suffix = extension.lower()
 	if suffix in _MD_EXTS:
-		return 'markdown:1'
-	if suffix == '.txt':
+		return f'markdown:{MARKDOWN_VERSION}'
+	if suffix in TEXT_EXTENSIONS:
 		return 'text:1'
 	if suffix in _TABLE_EXTS:
 		return 'table:1'
@@ -44,23 +47,37 @@ def parser_version_for(extension: str) -> str:
 		from axc_wensuo.parsers import docling as docling_parser
 
 		return docling_parser.parser_version()
-	return 'unknown:0'
+	raise ParseError(f'不支持的扩展名：{suffix}')
 
-def parse_file(path: str | Path, doc_id: str, *, index_dir: str | Path | None = None) -> ParsedDocument:
+def parse_file(
+	path: str | Path, doc_id: str, *, index_dir: str | Path | None = None, docling: DoclingParser | None = None
+) -> ParsedDocument:
 	file_path = Path(path)
-	suffix = file_path.suffix.lower()
 	try:
 		data = file_path.read_bytes()
 	except OSError as exc:
 		raise ParseError(f'无法读取文件：{exc}') from exc
+	digest = hashlib.sha256(data).hexdigest()
+	try:
+		parsed = _parse_content(file_path, doc_id, data, index_dir, docling)
+	except ParseError as exc:
+		raise ParseError(str(exc), source_sha256=digest) from exc
+	parsed.source_sha256 = digest
+	return parsed
+
+def _parse_content(
+	path: Path, doc_id: str, data: bytes, index_dir: str | Path | None, docling: DoclingParser | None
+) -> ParsedDocument:
+	suffix = path.suffix.lower()
 	if suffix in DOCS_EXTENSIONS:
 		if index_dir is None:
 			raise ParseError('解析该格式需要索引目录（用于解析缓存）')
-		return parse_docling(doc_id, file_path, Path(index_dir))
-	text, _encoding = decode_text(data, path=str(file_path))
+		parser = docling if docling is not None else DoclingParser()
+		return parser.parse(doc_id, path, Path(index_dir), source_sha256=hashlib.sha256(data).hexdigest())
+	text, _encoding = decode_text(data, path=str(path))
 	if suffix in _MD_EXTS:
 		return parse_markdown(doc_id, text)
-	if suffix == '.txt':
+	if suffix in TEXT_EXTENSIONS:
 		return parse_text(doc_id, text)
 	if suffix in _TABLE_EXTS:
 		return parse_table(doc_id, text, delimiter=_TABLE_EXTS[suffix])

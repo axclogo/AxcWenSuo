@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from axc_wensuo.errors import ConfigError, WenSuoError, WenSuoRuntimeError
+from axc_wensuo.errors import ConfigError, SyncError, WenSuoError, WenSuoRuntimeError
 from axc_wensuo.filters import Filters
 from axc_wensuo.kb import KnowledgeBase, ListDocsOptions, ReadOptions, SearchOptions
+from axc_wensuo.models import SyncIssue, SyncStatus
 
-__version__ = '0.2.1'
+__version__ = '0.3.0'
 
 __all__ = [
 	'ConfigError',
@@ -15,6 +16,9 @@ __all__ = [
 	'ListDocsOptions',
 	'ReadOptions',
 	'SearchOptions',
+	'SyncError',
+	'SyncStatus',
+	'SyncIssue',
 	'WenSuoError',
 	'WenSuoRuntimeError',
 	'__version__',

@@ -23,10 +23,17 @@ uv run pytest
 ## 代码风格
 
 - Tab 缩进、单引号、行宽 120、方法/类之间 1 个空行；`ruff` 规则 `E, F, I, B, UP`。
-- 中文注释与文档字符串为主，标识符、命令、JSON 字段用英文。
+- 注释与文档字符串采用单行中英双语，遵循 CODE_POLICY；标识符、命令、JSON 字段用英文。
 - 库优先：检索、同步等能力先写在 `KnowledgeBase` / 各模块里；`cli.py` 只做参数解析和输出格式化。
 - 显式失败：缺模型、缺可选依赖、配置非法时报错并给出修复方法，不静默回退。
 - 确定性：同一文档、同一配置、同一模型的检索顺序必须一致；分数相同时按 `chunk_id` 升序。
+
+## 文档规范
+
+- 文档只保留可长期复用的安装、使用、接口契约、架构、开发规范和版本变更说明。
+- 示例使用中性技术内容，不包含组织名称、内部项目、实际业务术语或内部路径。
+- 不提交单次任务报告、交付清单、对接提示词、私有语料测量结果或临时调参记录；通用方法归入现有指南。
+- 行为修改同步更新相应指南与需求规范，避免同一接口在不同章节出现冲突说明。
 
 ## 测试
 
@@ -56,23 +63,27 @@ uv run pytest
 ### 修改索引结构
 
 - 递增 `store.py` 的 `SCHEMA_VERSION`，并更新 `docs/REQUIREMENTS.md` 第 12 节。
-- 旧索引会明确报错并提示删除索引目录，不做隐式迁移。
+- 旧索引会明确报错；停止请求并关闭已有实例后，调用 `KnowledgeBase.rebuild(root)` 重建，不做隐式迁移。
 - 在 `tests/test_sync.py` 中补重建、增量、并发场景。
 
-### 发布新版本的模型（`models-v1` 已发布；换模型或 revision 时用新标签）
+### 发布模型
+
+更换模型或 revision 时使用新的 Release 标签；下载元信息以 `embedder_meta.py` 为准。
+
 1. 导出（torch 等只临时安装，不进项目依赖）：
-   `uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5`
+   `uv run --python 3.13 --with torch --with transformers --with onnx --with onnxruntime --with huggingface_hub python tools/export_embedder.py --output dist/models/bge-small-zh-v1.5`
    脚本会校验 opset、单文件、可加载、输出名与形状，并打印两个文件的 SHA-256。同一 revision 重复导出结果逐字节相同。
-   当前 revision 的哈希：`model.onnx` = `766903529093e202cd43e0f94a621c776b37085d36f48d3b42a623a308a0819e`（94,859,070 字节），
-   `tokenizer.json` = `48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26`（439,125 字节）。
 2. 先上传 Release，再改代码（顺序不能反，否则 `ws models download` 会下载到 404）：
-   `gh release create models-v1 dist/models/bge-small-zh-v1.5/model.onnx dist/models/bge-small-zh-v1.5/tokenizer.json --title models-v1 --notes "bge-small-zh-v1.5 ONNX（opset 17）"`
+   `gh release create <新模型标签> dist/models/bge-small-zh-v1.5/model.onnx dist/models/bge-small-zh-v1.5/tokenizer.json --title <新模型标签> --notes "bge-small-zh-v1.5 ONNX（opset 17）"`
 3. 把两个哈希填进 `src/axc_wensuo/embedder_meta.py` 的 `MODEL_FILES`，更新 README 的模型说明和 CHANGELOG。
+
 ### 发布 Python 包
+
 1. 改 `src/axc_wensuo/__init__.py` 的 `__version__`，把 CHANGELOG 的 Unreleased 改成该版本并写日期，提交。
 2. 构建并上传（PyPI 令牌只放在环境变量里，不写进仓库、命令行参数或日志）：
    `rm -rf dist && uv build && UV_PUBLISH_TOKEN=<令牌> uv publish`
 3. 打标签推送：`git tag v<版本> && git push origin v<版本>`。
+
 ## 提交与 Pull Request
 
 - 一个 PR 做一件事；包含行为变更时同步更新文档与 CHANGELOG。

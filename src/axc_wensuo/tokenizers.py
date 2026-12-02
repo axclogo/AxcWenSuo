@@ -92,7 +92,7 @@ def tokenizer_signature(name: str) -> str:
 		return f'cjk_bigram:{CJK_BIGRAM_VERSION}'
 	if name == 'jieba':
 		jieba = _jieba_module()
-		return f'jieba:{getattr(jieba, "__version__", "unknown")}'
+		return f'jieba:{jieba.__version__}'
 	raise ConfigError(f'未知分词器：{name!r}；可选：{", ".join(TOKENIZER_NAMES)}')
 
 @dataclass(frozen=True)

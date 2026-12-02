@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
 from dataclasses import dataclass
 
 from axc_wensuo.config import LexicalConfig
 from axc_wensuo.filters import Filters
 from axc_wensuo.store import Store
-from axc_wensuo.tokenizers import Tokenizer
 
 
 @dataclass(frozen=True)
@@ -19,18 +17,9 @@ class LexicalHit:
 	score: float
 
 class LexicalIndex:
-	def __init__(self, store: Store, config: LexicalConfig, tokenizer: Tokenizer) -> None:
+	def __init__(self, store: Store, config: LexicalConfig) -> None:
 		self.store = store
 		self.config = config
-		self.tokenizer = tokenizer
-
-	def term_frequencies(self, text: str, meta_text: str) -> tuple[Counter[str], Counter[str]]:
-		"""Count body and meta tokens separately. 分别统计正文与元信息词频。"""
-		return self.tokenizer.counts(text), self.tokenizer.counts(meta_text)
-
-	def weighted_length(self, body: Counter[str], meta: Counter[str]) -> float:
-		weight = self.config.title_weight
-		return float(sum(body.values()) + weight * sum(meta.values()))
 
 	def search(self, query_tokens: list[str], filters: Filters, limit: int) -> list[LexicalHit]:
 		if not query_tokens:

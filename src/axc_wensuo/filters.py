@@ -8,6 +8,8 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import Any
 
+from axc_wensuo.errors import ConfigError
+
 
 def _dedupe(values: tuple[str, ...]) -> tuple[str, ...]:
 	seen: set[str] = set()
@@ -26,7 +28,7 @@ def normalize_file_types(values: tuple[str, ...]) -> tuple[str, ...]:
 		if item.startswith('.'):
 			item = item[1:]
 		if not item:
-			continue
+			raise ConfigError('file_types 不能包含空扩展名')
 		result.append(item)
 	return _dedupe(tuple(result))
 
@@ -39,18 +41,31 @@ class Filters:
 	tags: tuple[str, ...] = ()
 	file_types: tuple[str, ...] = ()
 	modified_after: dt.date | None = None
+	doc_ids: tuple[str, ...] = ()
+	tags_any: tuple[str, ...] = ()
+
+	def __post_init__(self) -> None:
+		for name in ('scope', 'tags', 'file_types', 'doc_ids', 'tags_any'):
+			values = getattr(self, name)
+			if not isinstance(values, (tuple, list)) or any(
+				not isinstance(value, str) or not value for value in values
+			):
+				raise ConfigError(f'{name} 必须是非空字符串的列表或元组，空集合表示不限制')
+		if self.path_prefix is not None and not isinstance(self.path_prefix, str):
+			raise ConfigError('path_prefix 必须是字符串')
+		if self.modified_after is not None and not isinstance(self.modified_after, dt.date):
+			raise ConfigError('modified_after 必须是 date')
 
 	def normalized(self) -> Filters:
 		return replace(
 			self,
-			scope=_dedupe(tuple(_nfc(scope) for scope in self.scope if scope)),
-			tags=_dedupe(tuple(_nfc(tag) for tag in self.tags if tag)),
+			scope=_dedupe(tuple(_nfc(scope) for scope in self.scope)),
+			tags=_dedupe(tuple(_nfc(tag) for tag in self.tags)),
+			doc_ids=_dedupe(tuple(_nfc(value) for value in self.doc_ids)),
+			tags_any=_dedupe(tuple(_nfc(value) for value in self.tags_any)),
 			file_types=normalize_file_types(self.file_types),
 			path_prefix=_nfc(self.path_prefix) if self.path_prefix else None,
 		)
-
-	def is_empty(self) -> bool:
-		return not (self.scope or self.path_prefix or self.tags or self.file_types or self.modified_after)
 
 	def to_dict(self) -> dict[str, Any]:
 		"""Canonical dict for gap dedupe. 用于缺口去重的规范字典。"""
@@ -65,6 +80,10 @@ class Filters:
 			data['scope'] = list(self.scope)
 		if self.tags:
 			data['tags'] = list(self.tags)
+		if self.doc_ids:
+			data['doc_ids'] = list(self.doc_ids)
+		if self.tags_any:
+			data['tags_any'] = list(self.tags_any)
 		return data
 
 	def canonical_json(self) -> str:
@@ -84,9 +103,19 @@ class Filters:
 		for tag in self.tags:
 			conditions.append(f'EXISTS (SELECT 1 FROM doc_tags AS t WHERE t.doc_id = {alias}.doc_id AND t.tag = ?)')
 			params.append(tag)
-		for file_type in self.file_types:
-			conditions.append(f"lower({alias}.doc_id) LIKE ? ESCAPE '\\'")
-			params.append(f'%.{_escape_like(file_type)}')
+		if self.file_types:
+			parts = [f"lower({alias}.doc_id) LIKE ? ESCAPE '\\'" for _ in self.file_types]
+			conditions.append('(' + ' OR '.join(parts) + ')')
+			params.extend(f'%.{_escape_like(value)}' for value in self.file_types)
+		if self.doc_ids:
+			conditions.append(f'{alias}.doc_id IN ({", ".join("?" for _ in self.doc_ids)})')
+			params.extend(self.doc_ids)
+		if self.tags_any:
+			placeholders = ', '.join('?' for _ in self.tags_any)
+			conditions.append(
+				f'EXISTS (SELECT 1 FROM doc_tags t WHERE t.doc_id = {alias}.doc_id AND t.tag IN ({placeholders}))'
+			)
+			params.extend(self.tags_any)
 		if self.modified_after is not None:
 			conditions.append(f'{alias}.modified_ts >= ?')
 			params.append(local_midnight(self.modified_after))
@@ -106,6 +135,4 @@ def parse_modified_after(value: str) -> dt.date:
 	try:
 		return dt.date.fromisoformat(value)
 	except ValueError as exc:
-		from axc_wensuo.errors import ConfigError
-
 		raise ConfigError(f'--modified-after 必须是 YYYY-MM-DD 格式：{value!r}') from exc

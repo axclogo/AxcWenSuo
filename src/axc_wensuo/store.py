@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -13,14 +14,14 @@ from typing import Any
 
 import filelock
 
-from axc_wensuo.errors import WenSuoRuntimeError
-from axc_wensuo.models import Location
+from axc_wensuo.errors import SyncError, WenSuoRuntimeError
+from axc_wensuo.models import Location, SyncIssue
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_NAME = 'index.sqlite'
 LOCK_NAME = 'lock'
 
-SCHEMA_SQL = """
+SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -105,16 +106,20 @@ CREATE TABLE IF NOT EXISTS gaps (
 	missing_identifiers TEXT NOT NULL,
 	PRIMARY KEY (query, filters, entry)
 ) WITHOUT ROWID;
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '{SCHEMA_VERSION}');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_state', 'not_built');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('sync_issues', '[]');
 """
 
 
 def _dumps(value: Any) -> str:
 	return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
-def _loads(value: str | None, default: Any = None) -> Any:
-	if not value:
-		return default
-	return json.loads(value)
+def _loads(value: str) -> Any:
+	try:
+		return json.loads(value)
+	except json.JSONDecodeError as exc:
+		raise WenSuoRuntimeError('索引 JSON 数据损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)') from exc
 
 @dataclass(frozen=True)
 class FailureRecord:
@@ -150,6 +155,8 @@ class IndexLock:
 			self._lock.acquire(timeout=timeout)
 		except filelock.Timeout:
 			return False
+		except OSError as exc:
+			raise SyncError('lock', [SyncIssue(None, str(exc), 'lock')], may_have_changes=False) from exc
 		return True
 
 	def release(self) -> None:
@@ -170,29 +177,51 @@ class Store:
 		self.index_dir.mkdir(parents=True, exist_ok=True)
 		self.path = self.index_dir / DB_NAME
 		self.conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
-		self.conn.row_factory = sqlite3.Row
-		self.conn.execute('PRAGMA busy_timeout=10000')
-		self.conn.execute('PRAGMA synchronous=NORMAL')
-		self.conn.execute('PRAGMA temp_store=MEMORY')
-		self.conn.execute('PRAGMA cache_size=-32000')
-		self._retry_locked(lambda: self.conn.execute('PRAGMA journal_mode=WAL'))
-		self._init_schema()
+		try:
+			self.conn.row_factory = sqlite3.Row
+			self.conn.execute('PRAGMA busy_timeout=10000')
+			self.conn.execute('PRAGMA synchronous=NORMAL')
+			self.conn.execute('PRAGMA temp_store=MEMORY')
+			self.conn.execute('PRAGMA cache_size=-32000')
+			self._retry_locked(lambda: self.conn.execute('PRAGMA journal_mode=WAL'))
+			self._init_schema()
+		except (sqlite3.Error, WenSuoRuntimeError, ValueError):
+			self.conn.close()
+			raise
 
 	def _init_schema(self) -> None:
 		version = self._schema_version()
 		if version == SCHEMA_VERSION:
 			return
-		if version is not None and version != SCHEMA_VERSION:
+		if version is not None:
 			raise WenSuoRuntimeError(
 				f'索引版本 {version} 与当前程序要求的 {SCHEMA_VERSION} 不兼容；'
-				f'请删除索引目录 {self.index_dir} 后重新同步'
+				'请关闭旧实例后调用 KnowledgeBase.rebuild(root) 全量重建'
 			)
-		self._retry_locked(lambda: self.conn.executescript(SCHEMA_SQL))
-		self._retry_locked(
-			lambda: self.conn.execute(
-				"INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+		self._retry_locked(lambda: self.conn.executescript(f'BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nCOMMIT;'))
+
+	@staticmethod
+	def rebuild(index_dir: Path) -> None:
+		"""Reset derived storage under the caller's index lock. 调用方持索引锁时重置派生存储。"""
+		connection = sqlite3.connect(str(index_dir / DB_NAME), timeout=30.0, isolation_level=None)
+		try:
+			objects = connection.execute(
+				"SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT GLOB 'sqlite_*'"
+			).fetchall()
+			drops = []
+			for kind, name in objects:
+				quoted = name.replace('"', '""')
+				drops.append(f'DROP {kind.upper()} "{quoted}";')
+			reset_sql = '\n'.join(drops)
+			connection.executescript(
+				f'BEGIN IMMEDIATE;\n{reset_sql}\n{SCHEMA_SQL}\n'
+				"UPDATE meta SET value = 'running_or_interrupted' WHERE key = 'sync_state';\nCOMMIT;"
 			)
-		)
+		finally:
+			connection.close()
+		cache = index_dir / 'parsed'
+		if cache.exists() or cache.is_symlink():
+			shutil.rmtree(cache)
 
 	def _schema_version(self) -> int | None:
 		exists = self.conn.execute(
@@ -201,7 +230,9 @@ class Store:
 		if exists is None:
 			return None
 		row = self.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-		return int(row['value']) if row is not None else None
+		if row is None:
+			raise WenSuoRuntimeError('索引缺少 schema_version；请关闭实例后调用 KnowledgeBase.rebuild(root)')
+		return int(row['value'])
 
 	@staticmethod
 	def _retry_locked(action: Callable[[], Any], *, timeout: float = 30.0) -> None:
@@ -239,6 +270,16 @@ class Store:
 		else:
 			self.conn.execute('COMMIT')
 
+
+	@contextmanager
+	def snapshot(self) -> Iterator[None]:
+		"""Keep all retrieval reads in one WAL snapshot. 全部检索读取共享一个 WAL 快照。"""
+		self.conn.execute('BEGIN')
+		try:
+			self.conn.execute('SELECT COUNT(*) FROM meta').fetchone()
+			yield
+		finally:
+			self.conn.execute('ROLLBACK')
 
 	def get_meta(self, key: str, default: str | None = None) -> str | None:
 		row = self.conn.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
@@ -297,7 +338,7 @@ class Store:
 		self.conn.execute('DELETE FROM doc_tags WHERE doc_id = ?', (doc['doc_id'],))
 		self.conn.executemany(
 			'INSERT OR IGNORE INTO doc_tags(doc_id, tag) VALUES (?, ?)',
-			[(doc['doc_id'], tag) for tag in _loads(doc['tags'], [])],
+			[(doc['doc_id'], tag) for tag in _loads(doc['tags'])],
 		)
 
 	def delete_document(self, doc_id: str) -> None:
@@ -360,7 +401,7 @@ class Store:
 		row = self.conn.execute(
 			"""
 			SELECT c.chunk_id, c.doc_id, d.title AS doc_title, c.scope, c.title_path, c.location, c.ordinal,
-			       c.text, c.modified_ts
+			       c.text, c.modified_ts, d.sha256 AS doc_sha256
 			FROM chunks AS c JOIN docs AS d ON d.doc_id = c.doc_id
 			WHERE c.chunk_id = ?
 			""",
@@ -368,10 +409,7 @@ class Store:
 		).fetchone()
 		if row is None:
 			return None
-		data = dict(row)
-		data['title_path'] = _loads(data['title_path'], [])
-		data['location'] = Location.from_dict(_loads(data['location'], {'kind': 'section'}))
-		return data
+		return self._chunk_row(row)
 
 	def chunks_for_doc(self, doc_id: str) -> list[dict[str, Any]]:
 		rows = self.conn.execute('SELECT * FROM chunks WHERE doc_id = ? ORDER BY ordinal', (doc_id,)).fetchall()
@@ -380,8 +418,11 @@ class Store:
 	@staticmethod
 	def _chunk_row(row: sqlite3.Row) -> dict[str, Any]:
 		data = dict(row)
-		data['title_path'] = _loads(data['title_path'], [])
-		data['location'] = Location.from_dict(_loads(data['location'], {'kind': 'section'}))
+		data['title_path'] = _loads(data['title_path'])
+		try:
+			data['location'] = Location.from_dict(_loads(data['location']))
+		except (KeyError, TypeError, ValueError) as exc:
+			raise WenSuoRuntimeError('索引位置数据损坏；请关闭实例后调用 KnowledgeBase.rebuild(root)') from exc
 		return data
 
 	def docs_with_filters(self, where_sql: str, params: list[Any]) -> list[dict[str, Any]]:
@@ -393,7 +434,7 @@ class Store:
 		documents: list[dict[str, Any]] = []
 		for row in rows:
 			data = dict(row)
-			data['tags'] = _loads(data['tags'], [])
+			data['tags'] = _loads(data['tags'])
 			documents.append(data)
 		return documents
 
@@ -511,6 +552,14 @@ class Store:
 		return [row['run'] for row in rows]
 
 
+	def filtered_ident_runs(self, identifier: str, where_sql: str, params: list[Any]) -> list[str]:
+		clause = f'AND {where_sql}' if where_sql else ''
+		rows = self.conn.execute(
+			f'SELECT DISTINCT i.run FROM chunk_ident i JOIN chunks c ON c.id = i.chunk_pk '
+			f'WHERE instr(i.run, ?) > 0 {clause}', [identifier, *params],
+		)
+		return [row['run'] for row in rows]
+
 	def get_failure(self, doc_id: str) -> dict[str, Any] | None:
 		row = self.conn.execute('SELECT * FROM failures WHERE doc_id = ?', (doc_id,)).fetchone()
 		return dict(row) if row is not None else None
@@ -606,7 +655,7 @@ class Store:
 			rows = self.conn.execute(
 				f"""
 				SELECT c.id, c.chunk_id, c.doc_id, d.title AS doc_title, c.scope, c.title_path, c.location,
-				       c.ordinal, c.text, c.index_text, c.modified_ts
+				       c.ordinal, c.text, c.index_text, c.modified_ts, d.sha256 AS doc_sha256
 				FROM chunks AS c JOIN docs AS d ON d.doc_id = c.doc_id
 				WHERE c.id IN ({placeholders})
 				""",

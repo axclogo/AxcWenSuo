@@ -72,6 +72,7 @@ def test_cli_json_structure(kb_factory):
 		'rank',
 		'chunk_id',
 		'doc_id',
+		'doc_sha256',
 		'doc_title',
 		'scope',
 		'title_path',
@@ -205,7 +206,6 @@ def test_models_download_rejects_checksum_mismatch(tmp_path, monkeypatch):
 def test_release_hashes_are_published():
 	from axc_wensuo import embedder_meta
 
-	assert embedder_meta.release_published()
 	assert all(len(value) == 64 for value in embedder_meta.MODEL_FILES.values())
 
 

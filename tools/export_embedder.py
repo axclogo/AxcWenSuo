@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""Export bge-small-zh-v1.5 to ONNX and verify the result. 导出 bge-small-zh-v1.5 为 ONNX 并校验结果。
-
-Run with temporary dependencies only. 运行方式（依赖只临时安装，不进项目依赖）：
-	uv run --no-project --python 3.13 --with torch --with transformers --with onnx --with onnxruntime \
-		--with huggingface_hub python tools/export_embedder.py --output <dir>
-"""
+"""Export and verify bge-small-zh-v1.5 ONNX; usage in CONTRIBUTING.md. 导出并校验向量模型，用法见贡献指南。"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 from pathlib import Path
+
+from axc_wensuo.hashing import file_sha256
 
 MODEL_ID = 'BAAI/bge-small-zh-v1.5'
 REVISION = '7999e1d3359715c523056ef9478215996d62a620'
@@ -25,14 +21,6 @@ RELEASE_FILES = ('model.onnx', 'tokenizer.json')
 
 class ExportError(Exception):
 	"""The exported model does not meet FR-512. 导出结果不满足 FR-512。"""
-
-
-def sha256(path: Path) -> str:
-	digest = hashlib.sha256()
-	with path.open('rb') as handle:
-		for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-			digest.update(chunk)
-	return digest.hexdigest()
 
 
 def _parse_args() -> argparse.Namespace:
@@ -66,8 +54,7 @@ def _export_model(args: argparse.Namespace, output: Path) -> None:
 		torch.ones(2, 16, dtype=torch.int64),
 		torch.zeros(2, 16, dtype=torch.int64),
 	)
-	# dynamo=False: the TorchScript exporter honours opset 17 and writes one self-contained file.
-	# dynamo=False：TorchScript 导出器遵守 opset 17，且只写一个自包含文件。
+	# TorchScript keeps opset 17 and a self-contained file. TorchScript 保持 opset 17，生成自包含文件。
 	torch.onnx.export(
 		model,
 		example,
@@ -127,7 +114,9 @@ def export(args: argparse.Namespace) -> dict[str, dict[str, object]]:
 	_export_model(args, output)
 	shutil.copyfile(hf_hub_download(args.model, 'tokenizer.json', revision=args.revision), output / 'tokenizer.json')
 	verify_model(output)
-	return {name: {'sha256': sha256(output / name), 'size': (output / name).stat().st_size} for name in RELEASE_FILES}
+	return {
+		name: {'sha256': file_sha256(output / name), 'size': (output / name).stat().st_size} for name in RELEASE_FILES
+	}
 
 
 def main() -> int:
